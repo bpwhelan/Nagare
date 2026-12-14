@@ -342,8 +342,8 @@ fn groups(items: Vec<SourceItem>, target_language: &str) -> BTreeMap<String, Gro
         let language = history
             .audio_languages
             .iter()
-            .map(|s| language_name(s))
-            .find(|s| s == &target)
+            .find(|tag| crate::language::language_matches_target(Some(tag), target_language))
+            .map(|_| target.clone())
             .or_else(|| history.audio_languages.first().map(|s| language_name(s)))
             .unwrap_or(target);
         let (activity, content_type) = if history.server_kind == MediaServerKind::Audiobookshelf {

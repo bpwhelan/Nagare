@@ -1,13 +1,16 @@
 <script>
   import { onDestroy, tick } from 'svelte';
   import { logEnrichment } from './enrichmentLog.js';
-  import { needsConfirmation } from './enhancementPolicy.js';
+  import GroupChoice from './GroupChoice.svelte';
+  import { needsConfirmation, defaultGroupChoice, needsGroupChoice } from './enhancementPolicy.js';
   import {
     activeHistoryItemId,
     audioEndOffset,
     audioStartOffset,
     alwaysReuseMiningAssets,
     autoApprove,
+    sessionState,
+    showCardConfirmation,
     currentView,
     defaultGenerateAvif,
     dialogCard,
@@ -20,25 +23,46 @@
     nativeSubtitles,
     isPlaying,
   } from './stores.js';
-  import { enrichCard, skipEnrichment, previewAudio, previewScreenshot, getSubtitleMatches, firePlayPause, queueEnrichCard } from './api.js';
+  import { getReviewSubtitles, markCardReviewed, skipEnrichment, previewAudio, previewScreenshot, getSubtitleMatches, firePlayPause, queueEnrichCard } from './api.js';
   import { audioMimeType, formatTime, imageMimeType, gatherTranslation } from './utils.js';
 
   export let enabled = true;
-  $: card = enabled ? ($dialogCard || ($currentView === 'timeline' && !$autoApprove
+  $: card = enabled ? ($dialogCard || ($currentView === 'timeline' && $showCardConfirmation
     ? $pendingCards.find(c => needsConfirmation(c, $autoApprove)) : null) || null) : null;
   $: isRouteCard = $dialogCard != null;
   $: isHistoryCard = card?.source === 'mining_history';
   $: mediaItemId = card?.history_id || $activeHistoryItemId || null;
+  $: defaultsApplied = card?.source === 'defaults_applied';
+  let snapshot = null, snapshotId = null, contextError = '', loadingContext = false;
+  $: contextId = mediaItemId && card ? card.event.note_id : null;
+  $: if (snapshotId !== contextId) loadContext(contextId);
+  $: lines = mediaItemId ? snapshot?.lines ?? [] : $subtitles;
+  $: nativeLines = mediaItemId ? snapshot?.native_lines ?? [] : $nativeSubtitles;
+  async function loadContext(id) {
+    snapshotId = id;
+    snapshot = null;
+    contextError = '';
+    loadingContext = id != null;
+    if (id == null) return;
+    try {
+      const data = await getReviewSubtitles(id);
+      if (snapshotId === id) snapshot = data;
+    } catch (error) {
+      if (snapshotId === id) contextError = error.message;
+    } finally {
+      if (snapshotId === id) loadingContext = false;
+    }
+  }
   $: matchedIndex = card?.matched_line_index;
-  $: matchedLine = matchedIndex != null ? $subtitles[matchedIndex] : null;
+  $: matchedLine = matchedIndex != null ? lines[matchedIndex] : null;
 
   // Fallback: nearest subtitle to current playback position (live mode only)
-  $: nearestFallback = (!matchedLine && !$activeHistoryItemId && $subtitles.length > 0)
-    ? $subtitles.reduce((best, line) => {
+  $: nearestFallback = (!matchedLine && !mediaItemId && lines.length > 0)
+    ? lines.reduce((best, line) => {
         const mid = (line.start_ms + line.end_ms) / 2;
         const bestMid = (best.start_ms + best.end_ms) / 2;
         return Math.abs(mid - $positionMs) < Math.abs(bestMid - $positionMs) ? line : best;
-      }, $subtitles[0])
+      }, lines[0])
     : null;
 
   // History match state
@@ -46,6 +70,7 @@
   let fetchingMatches = false;
   let selectedHistoryMatch = null;
   let lastCardKey = null;
+  let grouping = null, watchEncounters = false;
   let submitting = false;
   let lastMinedLine = null;
   let reusePrompt = false;
@@ -58,12 +83,12 @@
 
   // Which line index is the "anchor" (the originally matched line)
   $: storedAnchorLineIndex = matchedIndex ?? card?.included_line_first ?? null;
-  $: anchorLineIndex = $activeHistoryItemId
+  $: anchorLineIndex = mediaItemId
     ? (selectedHistoryMatch?.line_index ?? storedAnchorLineIndex)
-    : (matchedIndex ?? (nearestFallback ? $subtitles.indexOf(nearestFallback) : null));
+    : (matchedIndex ?? (nearestFallback ? lines.indexOf(nearestFallback) : null));
 
-  $: activeLine = $activeHistoryItemId
-    ? ($subtitles[selectedHistoryMatch?.line_index ?? storedAnchorLineIndex ?? -1] || null)
+  $: activeLine = mediaItemId
+    ? (lines[selectedHistoryMatch?.line_index ?? storedAnchorLineIndex ?? -1] || null)
     : (matchedLine || nearestFallback);
 
   $: activeLineKey = activeLine
@@ -80,7 +105,7 @@
   );
 
   // Context lines showing included range highlighted
-  $: contextLines = getContextLines(anchorLineIndex, includedLineFirst, includedLineLast, $subtitles);
+  $: contextLines = getContextLines(anchorLineIndex, includedLineFirst, includedLineLast, lines);
 
   let editedSentence = '';
   let editedTranslation = '';
@@ -137,8 +162,8 @@
 
   // Slider window: show ±15s around the anchor line for the range slider
   const SLIDER_PADDING_MS = 15000;
-  $: sliderMin = activeLine ? Math.max(0, activeLine.start_ms - SLIDER_PADDING_MS) : 0;
-  $: sliderMax = activeLine ? activeLine.end_ms + SLIDER_PADDING_MS : 10000;
+  $: sliderMin = Math.max(0, (activeLine?.start_ms ?? card?.start_ms ?? 0) - SLIDER_PADDING_MS);
+  $: sliderMax = (activeLine?.end_ms ?? card?.end_ms ?? 0) + SLIDER_PADDING_MS;
 
   const NORMALIZE_IGNORED_CHARS = new Set([
     '。', '、', '！', '？', '「', '」', '『', '』', '（', '）', '【', '】', '・', '…', '―',
@@ -203,8 +228,8 @@
       return card?.event.sentence || '';
     }
 
-    const lines = $subtitles.slice(includedLineFirst, includedLineLast + 1);
-    const fullText = lines.map(l => l.text).join('');
+    const selectedLines = lines.slice(includedLineFirst, includedLineLast + 1);
+    const fullText = selectedLines.map(l => l.text).join('');
     return mergeSentenceMarkup(fullText, card?.event.sentence || '');
   }
 
@@ -213,8 +238,11 @@
     ? `${card.source || 'pending'}:${card.event.note_id}:${card.updated_at || 'new'}`
     : null;
 
+  $: if (!card && enabled) lastCardKey = null;
   $: if (card && cardKey !== lastCardKey) {
     lastCardKey = cardKey;
+    grouping = defaultGroupChoice(card.grouping);
+    watchEncounters = false;
     editedSentence = card.matched_text && (card.source === 'pending' || card.source === 'retry')
       ? mergeSentenceMarkup(card.matched_text, card.event.sentence) : card.event.sentence || '';
     editedTranslation = '';
@@ -225,33 +253,38 @@
     includedLineLast = card.included_line_last ?? null;
     startMs = card.start_ms ?? 0;
     endMs = card.end_ms ?? 0;
-    editedTranslation = gatherTranslation($nativeSubtitles, startMs, endMs);
+    editedTranslation = gatherTranslation(nativeLines, startMs, endMs);
     generateAvif = card.generate_avif ?? $defaultGenerateAvif;
     submitting = false;
     reusePrompt = false;
     alwaysReuseFromPrompt = false;
     cleanupAudio();
     cleanupScreenshot();
-    if ($activeHistoryItemId && matchedIndex == null && includedLineFirst == null) {
-      fetchHistoryMatches(card.event.sentence);
-    } else if ($pauseOnEnhance && $isPlaying) {
+    if (mediaItemId && matchedIndex == null && includedLineFirst == null) {
+      fetchHistoryMatches(card.event.sentence, mediaItemId, card.event.note_id);
+    } else if (!$dialogCard && $pauseOnEnhance && $isPlaying && mediaItemId === $sessionState.now_playing?.history_id) {
       firePlayPause(true);
       pausedByDialog = true;
     }
   }
 
+  $: if (!card && enabled && pausedByDialog) {
+    firePlayPause(false);
+    pausedByDialog = false;
+  }
+
   /** Compute startMs/endMs from includedLine* bounds + configured offsets. */
   function setRangeFromInclusion() {
     if (includedLineFirst == null || includedLineLast == null) return;
-    const first = $subtitles[includedLineFirst];
-    const last = $subtitles[includedLineLast];
+    const first = lines[includedLineFirst];
+    const last = lines[includedLineLast];
     if (!first || !last) return;
     startMs = Math.max(0, first.start_ms - $audioStartOffset);
     endMs = last.end_ms + $audioEndOffset;
   }
 
   // When the anchor line resolves, initialize the included range to just that line
-  $: if (anchorLineIndex != null && includedLineFirst == null && $subtitles[anchorLineIndex]) {
+  $: if (anchorLineIndex != null && includedLineFirst == null && lines[anchorLineIndex]) {
     includedLineFirst = anchorLineIndex;
     includedLineLast = anchorLineIndex;
     setRangeFromInclusion();
@@ -261,17 +294,18 @@
   // Auto-gather the native-language translation for the current mined range
   // until the user edits it manually.
   $: if (!translationDirty) {
-    editedTranslation = gatherTranslation($nativeSubtitles, startMs, endMs);
+    editedTranslation = gatherTranslation(nativeLines, startMs, endMs);
   }
 
   function rebuildSentence() {
     editedSentence = buildSelectedSentence();
   }
 
-  async function fetchHistoryMatches(sentence) {
+  async function fetchHistoryMatches(sentence, itemId, noteId) {
     fetchingMatches = true;
     try {
-      const results = await getSubtitleMatches(sentence, $activeHistoryItemId);
+      const results = await getSubtitleMatches(sentence, itemId);
+      if (card?.event.note_id !== noteId) return;
       historyMatches = results;
       if (results.length === 1) {
         applyHistoryMatch(results[0]);
@@ -302,7 +336,7 @@
 
   // Append the next subtitle line (extend selection forwards)
   function appendNext() {
-    if (includedLineLast == null || includedLineLast >= $subtitles.length - 1) return;
+    if (includedLineLast == null || includedLineLast >= lines.length - 1) return;
     includedLineLast++;
     setRangeFromInclusion();
     rebuildSentence();
@@ -376,11 +410,25 @@
       }
     }
 
+    if (defaultsApplied && !grouping && !watchEncounters && editedSentence === card.event.sentence && !translationDirty
+        && startMs === card.start_ms && endMs === card.end_ms && generateAvif === card.generate_avif
+        && includedLineFirst === card.included_line_first && includedLineLast === card.included_line_last) {
+      const id = card.event.note_id;
+      submitting = true;
+      try {
+        const result = await markCardReviewed(id, true);
+        if (!result.ok) throw new Error(result.error);
+        closeDialogAfterDispatch(id);
+      } catch (error) { showErrorToast(error.message); submitting = false; }
+      return;
+    }
+
     const fallbackCard = card;
     const noteId = card.event.note_id;
     const payload = {
       noteId,
       sentence: editedSentence,
+      confirmReview: true, grouping, watchEncounters,
       translation: editedTranslation || null,
       startMs,
       endMs,
@@ -419,7 +467,7 @@
     cleanupScreenshot();
     if (!isHistoryCard) {
       try {
-        const result = await skipEnrichment(card.event.note_id);
+        const result = await skipEnrichment(card.event.note_id, defaultsApplied);
         if (!result.ok) throw new Error(result.error || 'Could not skip this card');
       } catch (error) {
         showErrorToast(error.message);
@@ -560,7 +608,7 @@
   let sliderTrack = null;
   let dragging = null; // 'start' | 'end' | null
 
-  function sliderPct(ms) {
+  function sliderPct(ms, sliderMin, sliderMax) {
     const range = sliderMax - sliderMin;
     if (range <= 0) return 0;
     return Math.max(0, Math.min(100, ((ms - sliderMin) / range) * 100));
@@ -590,7 +638,7 @@
 
   /** Recompute includedLine* from current startMs/endMs and rebuild sentence if changed. */
   function updateIncludedFromSlider() {
-    const subs = $subtitles;
+    const subs = lines;
     let first = null;
     for (let i = 0; i < subs.length; i++) {
       if (subs[i].end_ms > startMs) { first = i; break; }
@@ -638,13 +686,13 @@
   <div class="overlay">
     <div class="dialog" use:trackDialog={card}>
       <div class="dialog-header">
-        <h2>{isHistoryCard ? 'Edit Mined Note' : 'New Card Detected'}</h2>
-        <span class="note-id">Note #{card.event.note_id}</span>
+        <h2>{defaultsApplied ? 'Review Anki Card' : isHistoryCard ? 'Edit Mined Note' : 'New Card Detected'}</h2>
+        <span class="note-id">Note #{card.event.grouped_into ?? card.event.note_id}</span>
       </div>
 
       <div class="dialog-body">
       <!-- History match picker (only in history mode) -->
-      {#if $activeHistoryItemId}
+      {#if mediaItemId}
         {#if fetchingMatches}
           <div class="match-status">Searching for subtitle match...</div>
         {:else if historyMatches === null}
@@ -681,23 +729,27 @@
               <span class="ctx-time">{formatTime(line.start_ms)}</span>
               <span class="ctx-text">{@html line.text.replace(/\n/g, '<br>')}</span>
             </div>
+          {:else}
+            <div class="match-status">{loadingContext ? 'Loading subtitle context…' : contextError || 'No saved subtitle context for this note.'}
+              {#if contextError}<button on:click={() => loadContext(contextId)}>Retry</button>{/if}
+            </div>
           {/each}
         </div>
         <div class="context-actions">
-          <button class="small-btn" on:click={appendPrev} disabled={includedLineFirst == null || includedLineFirst <= 0} title="Include previous subtitle line">
+          <button class="small-btn" on:click={appendPrev} disabled={!lines.length || includedLineFirst == null || includedLineFirst <= 0} title="Include previous subtitle line">
             ← Prev line
           </button>
-          <button class="small-btn" on:click={resetSelection} title="Reset to original matched line">
+          <button class="small-btn" on:click={resetSelection} disabled={!lines[anchorLineIndex]} title="Reset to original matched line">
             Reset
           </button>
-          <button class="small-btn" on:click={appendNext} disabled={includedLineLast == null || includedLineLast >= $subtitles.length - 1} title="Include next subtitle line">
+          <button class="small-btn" on:click={appendNext} disabled={includedLineLast == null || includedLineLast >= lines.length - 1} title="Include next subtitle line">
             Next line →
           </button>
         </div>
       </div>
 
       <!-- Sentence + translation editors (side-by-side when a native track is loaded) -->
-      <div class="text-fields" class:two-col={$nativeSubtitles.length > 0}>
+      <div class="text-fields" class:two-col={nativeLines.length > 0}>
         <div class="field-section">
           <label>
             <span class="label-text">Sentence</span>
@@ -705,7 +757,7 @@
           </label>
         </div>
 
-        {#if $nativeSubtitles.length > 0}
+        {#if nativeLines.length > 0}
           <div class="field-section">
             <label>
               <span class="label-text">Translation</span>
@@ -737,22 +789,22 @@
           on:pointerup={handleSliderPointerUp}
         >
           <!-- Subtitle line markers on the track -->
-          {#each $subtitles.filter(l => l.start_ms >= sliderMin && l.end_ms <= sliderMax) as line}
+          {#each lines.filter(l => l.start_ms >= sliderMin && l.end_ms <= sliderMax) as line}
             {@const isIncluded = includedLineFirst != null && line.index >= includedLineFirst && line.index <= includedLineLast}
             <div
               class="slider-sub-marker"
-              style="left: {sliderPct(line.start_ms)}%; width: {Math.max(2, sliderPct(line.end_ms) - sliderPct(line.start_ms))}%; background: {subtitleMarkerColor(line.index, isIncluded)}; opacity: {isIncluded ? 1 : 0.55}"
+              style="left: {sliderPct(line.start_ms, sliderMin, sliderMax)}%; width: {Math.max(2, sliderPct(line.end_ms, sliderMin, sliderMax) - sliderPct(line.start_ms, sliderMin, sliderMax))}%; background: {subtitleMarkerColor(line.index, isIncluded)}; opacity: {isIncluded ? 1 : 0.55}"
             ></div>
           {/each}
 
           <!-- Selected range highlight -->
-          <div class="slider-range" style="left: {sliderPct(startMs)}%; width: {Math.max(0, sliderPct(endMs) - sliderPct(startMs))}%"></div>
+          <div class="slider-range" style="left: {sliderPct(startMs, sliderMin, sliderMax)}%; width: {Math.max(0, sliderPct(endMs, sliderMin, sliderMax) - sliderPct(startMs, sliderMin, sliderMax))}%"></div>
 
           <!-- Start thumb -->
           <div
             class="slider-thumb start"
             role="slider" aria-label="Range start" aria-valuenow={startMs} tabindex="0"
-            style="left: {sliderPct(startMs)}%"
+            style="left: {sliderPct(startMs, sliderMin, sliderMax)}%"
             on:pointerdown={(e) => handleSliderPointerDown(e, 'start')}
           ></div>
 
@@ -760,7 +812,7 @@
           <div
             class="slider-thumb end"
             role="slider" aria-label="Range end" aria-valuenow={endMs} tabindex="0"
-            style="left: {sliderPct(endMs)}%"
+            style="left: {sliderPct(endMs, sliderMin, sliderMax)}%"
             on:pointerdown={(e) => handleSliderPointerDown(e, 'end')}
           ></div>
 
@@ -792,6 +844,8 @@
         {/if}
       </div>
 
+      <GroupChoice prompt={card.grouping} bind:choice={grouping} bind:watch={watchEncounters} disabled={submitting} />
+
       <!-- Fields preview (collapsed by default to save vertical space) -->
       <details class="fields-section">
         <summary>Card Fields ({Object.keys(card.event.fields).length})</summary>
@@ -810,10 +864,10 @@
       <!-- Actions (sticky footer — always visible) -->
       <div class="actions">
         <button on:click={handleSkip} disabled={submitting}>
-          {card.source === 'pending' ? 'Skip' : 'Close'}
+          {defaultsApplied ? 'Review later' : card.source === 'pending' ? 'Skip' : 'Close'}
         </button>
-        <button class="primary" on:click={() => handleConfirm()} disabled={submitting}>
-          {submitting ? 'Saving...' : (isHistoryCard ? 'Save Changes' : 'Confirm & Enrich')}
+        <button class="primary" on:click={() => handleConfirm()} disabled={submitting || (needsGroupChoice(card) && !grouping)}>
+          {submitting ? 'Saving...' : (defaultsApplied ? 'Confirm card' : isHistoryCard ? 'Save Changes' : 'Confirm & Enrich')}
         </button>
       </div>
     </div>

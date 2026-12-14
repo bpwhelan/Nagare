@@ -1,17 +1,13 @@
 <script>
-  import { audioTracks, selectedAudioTrackIndex, audioTrackResolution, showAudioTrackModal, showErrorToast, applyAudioTracksPayload } from './stores.js';
+  import { audioTracks, selectedAudioTrackIndex, showAudioTrackModal, showErrorToast, applyAudioTracksPayload } from './stores.js';
   import { selectAudioTrack } from './api.js';
 
   $: visible = $audioTracks.length > 1;
-  $: selectedTrack = $audioTracks.find(t => t.index === $selectedAudioTrackIndex) || null;
-
-  $: label = selectedTrack
-    ? selectedTrack.display_title || selectedTrack.language || `Track ${selectedTrack.index}`
-    : 'No audio track';
-
   async function handleChange(event) {
-    const value = event.currentTarget.value;
+    const select = event.currentTarget;
+    const value = select.value;
     if (value === '__modal__') {
+      select.value = $selectedAudioTrackIndex ?? '';
       showAudioTrackModal.set(true);
       return;
     }
@@ -25,12 +21,14 @@
       }
     } catch (e) {
       showErrorToast(e.message || 'Failed to select audio track');
+    } finally {
+      select.value = $selectedAudioTrackIndex ?? '';
     }
   }
 </script>
 
 {#if visible}
-  <div class="audio-track-picker">
+  <label class="audio-track-picker">
     <span class="audio-track-label">Audio</span>
     <select value={$selectedAudioTrackIndex ?? ''} on:change={handleChange}>
       {#each $audioTracks as track}
@@ -40,7 +38,7 @@
       {/each}
       <option value="__modal__">Preview tracks...</option>
     </select>
-  </div>
+  </label>
 {/if}
 
 <style>

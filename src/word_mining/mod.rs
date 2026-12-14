@@ -1,8 +1,9 @@
 mod analysis;
+pub(crate) use analysis::hiragana;
 pub(crate) mod db;
 mod dictionary;
 pub(crate) mod jobs;
-mod tokenizer;
+pub(crate) mod tokenizer;
 
 use crate::{
     api::AppState,
@@ -356,7 +357,7 @@ async fn media_info(State(state): State<Arc<AppState>>, Path(id): Path<String>) 
             let selected = tracks
                 .iter()
                 .find(|t| {
-                    crate::session::SessionManager::language_matches_target(
+                    crate::language::language_matches_target(
                         t.language.as_deref(),
                         &config.target_language,
                     )
@@ -400,7 +401,7 @@ async fn preview(
         let result=tokio::time::timeout(Duration::from_secs(45),async {
             if req.kind=="audio" {
                 let tracks=probe_audio(&source).await?;
-                let ordinal=req.audio_ordinal.or_else(||tracks.iter().find(|t|crate::session::SessionManager::language_matches_target(t.language.as_deref(),&config.target_language)).map(|t|t.ordinal))
+                let ordinal=req.audio_ordinal.or_else(||tracks.iter().find(|t|crate::language::language_matches_target(t.language.as_deref(),&config.target_language)).map(|t|t.ordinal))
                     .or_else(||(tracks.len()==1).then_some(0)).context("Choose an audio track first")?;
                 if ordinal>=tracks.len() { bail!("The chosen audio track no longer exists"); }
                 let (path,data)=media::extract_audio(&source,req.start_ms,req.end_ms,None,Some(ordinal),config.mining.audio_codec).await?;

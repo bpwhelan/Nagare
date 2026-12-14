@@ -20,6 +20,7 @@ pub struct ReviewSession {
 
 #[derive(Serialize)]
 pub struct ReviewCard {
+    pub title: String,
     pub dialog: EnrichmentDialogState,
     pub status: String,
     pub reviewed_at: Option<String>,
@@ -45,6 +46,11 @@ pub fn initialize(conn: &Connection) -> anyhow::Result<()> {
             dialog_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
             reviewed_at TEXT, last_error TEXT
         );
+        CREATE TABLE IF NOT EXISTS anki_group_targets(note_id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS anki_merges (
+            source INTEGER PRIMARY KEY, target INTEGER NOT NULL, receipt TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_anki_merges_target ON anki_merges(target);
         CREATE INDEX IF NOT EXISTS idx_review_cards_session ON review_cards(session_id);
         CREATE INDEX IF NOT EXISTS idx_review_sessions_updated ON review_sessions(updated_at DESC);
         INSERT OR IGNORE INTO review_sessions
@@ -67,6 +73,7 @@ pub fn initialize(conn: &Connection) -> anyhow::Result<()> {
             last_error = 'Enhancement was interrupted when Nagare stopped. Review and retry.'
             WHERE status IN ('queued', 'running');",
     )?;
+    crate::mining::add_column_if_missing(conn, "review_sessions", "native_track_json", "TEXT")?;
     Ok(())
 }
 
@@ -90,7 +97,7 @@ const SESSION_SELECT: &str = "SELECT s.id, s.history_id, s.title, s.created_at, 
     FROM review_sessions s JOIN review_cards c ON c.session_id = s.id";
 
 impl AppDatabase {
-    async fn review_query<T: Send + 'static>(
+    pub(crate) async fn review_query<T: Send + 'static>(
         &self,
         f: impl FnOnce(Connection) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
@@ -105,6 +112,7 @@ impl AppDatabase {
         session_id: String,
         title: String,
         track: SubtitleTrack,
+        native_track: Option<SubtitleTrack>,
         dialog: EnrichmentDialogState,
         audio_mapping: (Option<u32>, Option<usize>),
     ) -> anyhow::Result<()> {
@@ -119,10 +127,10 @@ impl AppDatabase {
                 tx.execute("UPDATE review_sessions SET updated_at = ?2 WHERE id = ?1", params![session_id, now])?;
             } else {
             tx.execute("INSERT INTO review_sessions
-                (id, history_id, title, track_json, created_at, updated_at, audio_index, audio_ordinal)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
+                (id, history_id, title, track_json, created_at, updated_at, audio_index, audio_ordinal, native_track_json)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8)
                 ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
-                params![session_id, dialog.history_id, title, serde_json::to_string(&track)?, now, audio_mapping.0, audio_mapping.1.map(|n| n as i64)])?;
+                params![session_id, dialog.history_id, title, serde_json::to_string(&track)?, now, audio_mapping.0, audio_mapping.1.map(|n| n as i64), native_track.map(|t| serde_json::to_string(&t)).transpose()?])?;
             }
             // A duplicate notification must never erase enhancement or review progress.
             let status = if dialog.source == crate::mining::EnrichmentSource::MiningHistory { "existing" } else { "pending" };
@@ -134,6 +142,9 @@ impl AppDatabase {
         }).await
     }
 
+    pub async fn is_group_target(&self, id: i64) -> anyhow::Result<bool> {
+        self.review_query(move |conn| Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM anki_group_targets WHERE note_id=?1 UNION ALL SELECT 1 FROM anki_merges WHERE target=?1)", [id], |r| r.get(0))?)).await
+    }
     pub async fn list_review_sessions(&self) -> anyhow::Result<Vec<ReviewSession>> {
         self.review_query(|conn| {
             let mut stmt = conn.prepare(&format!(
@@ -185,33 +196,50 @@ impl AppDatabase {
                 [&id],
                 |r| r.get(0),
             )?;
-            let mut stmt = conn.prepare(
-                "SELECT dialog_json, status, reviewed_at, last_error
-                FROM review_cards WHERE session_id = ?1 ORDER BY note_id",
-            )?;
-            let rows = stmt.query_map([id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                ))
-            })?;
-            let mut cards = Vec::new();
-            for row in rows {
-                let (raw, status, reviewed_at, last_error) = row?;
-                cards.push(ReviewCard {
-                    dialog: serde_json::from_str(&raw)?,
-                    status,
-                    reviewed_at,
-                    last_error,
-                });
-            }
+            let cards = read_cards(&conn, "s.id = ?1", [id])?;
             Ok(Some(ReviewDetail {
                 session,
                 track: serde_json::from_str(&raw)?,
                 cards,
             }))
+        })
+        .await
+    }
+
+    /// An episode can span multiple viewing sessions with different subtitle tracks.
+    pub async fn review_cards_for_episode(
+        &self,
+        history_id: String,
+    ) -> anyhow::Result<Vec<ReviewCard>> {
+        self.review_query(move |conn| read_cards(&conn, "s.history_id = ?1", [history_id]))
+            .await
+    }
+
+    pub async fn unconfirmed_cards(&self) -> anyhow::Result<Vec<ReviewCard>> {
+        self.review_query(|conn| read_cards(&conn, "c.reviewed_at IS NULL", []))
+            .await
+    }
+
+    pub async fn review_tracks(
+        &self,
+        note_id: i64,
+    ) -> anyhow::Result<Option<(SubtitleTrack, Option<SubtitleTrack>)>> {
+        self.review_query(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT s.track_json, s.native_track_json FROM review_sessions s
+                 JOIN review_cards c ON c.session_id = s.id WHERE c.note_id = ?1",
+                    [note_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?;
+            row.map(|(track, native)| {
+                Ok((
+                    serde_json::from_str(&track)?,
+                    native.as_deref().map(serde_json::from_str).transpose()?,
+                ))
+            })
+            .transpose()
         })
         .await
     }
@@ -241,7 +269,7 @@ impl AppDatabase {
     ) -> anyhow::Result<()> {
         self.review_query(move |conn| {
             conn.execute("UPDATE review_cards SET dialog_json = json_set(dialog_json, '$.card_ids', json(?2))
-                WHERE note_id = ?1", params![note_id, serde_json::to_string(&ids)?])?;
+                WHERE note_id = ?1 AND json_extract(dialog_json, '$.event.grouped_into') IS NULL", params![note_id, serde_json::to_string(&ids)?])?;
             Ok(())
         }).await
     }
@@ -273,6 +301,18 @@ impl AppDatabase {
         .await
     }
 
+    pub async fn finish_review_enhancement(
+        &self,
+        dialog: EnrichmentDialogState,
+        confirmed: bool,
+    ) -> anyhow::Result<()> {
+        self.review_query(move |conn| {
+            conn.execute("UPDATE review_cards SET status = 'enhanced', dialog_json = ?2, reviewed_at = ?3, last_error = NULL
+                WHERE note_id = ?1", params![dialog.event.note_id, serde_json::to_string(&dialog)?, confirmed.then(|| Utc::now().to_rfc3339())])?;
+            Ok(())
+        }).await
+    }
+
     pub async fn review_dialog_by_card_id(
         &self,
         card_id: i64,
@@ -293,6 +333,27 @@ impl AppDatabase {
     }
 }
 
+fn read_cards(
+    conn: &Connection,
+    predicate: &str,
+    params: impl rusqlite::Params,
+) -> anyhow::Result<Vec<ReviewCard>> {
+    let mut stmt = conn.prepare(&format!("SELECT c.dialog_json, c.status, c.reviewed_at, c.last_error, s.title
+        FROM review_cards c JOIN review_sessions s ON s.id = c.session_id WHERE {predicate} ORDER BY c.note_id"))?;
+    let mut rows = stmt.query(params)?;
+    let mut cards = Vec::new();
+    while let Some(row) = rows.next()? {
+        cards.push(ReviewCard {
+            dialog: serde_json::from_str(&row.get::<_, String>(0)?)?,
+            status: row.get(1)?,
+            reviewed_at: row.get(2)?,
+            last_error: row.get(3)?,
+            title: row.get(4)?,
+        });
+    }
+    Ok(cards)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,8 +368,10 @@ mod tests {
         let db = AppDatabase::new(path.clone(), None).await.unwrap();
         let track = parse_srt("1\n00:00:01,000 --> 00:00:02,000\n対象の文\n");
         let card = EnrichmentDialogState {
+            grouping: None,
             matched_text: None,
             event: NewCardEvent {
+                grouped_into: None,
                 note_id: 1,
                 sentence: "対象の文".into(),
                 fields: HashMap::new(),
@@ -331,19 +394,38 @@ mod tests {
             "session-one".into(),
             "Episode".into(),
             track.clone(),
+            Some(parse_srt("1\n00:00:01,000 --> 00:00:02,000\nTranslation\n")),
             card.clone(),
             (Some(2), Some(1)),
         )
         .await
         .unwrap();
-        db.update_review_card(1, "enhanced", Some(card.clone()), None)
+        db.finish_review_enhancement(card.clone(), false)
             .await
             .unwrap();
-        assert!(db.mark_reviewed(1, true).await.unwrap());
+        assert_eq!(db.unconfirmed_cards().await.unwrap().len(), 1);
+        db.finish_review_enhancement(card.clone(), true)
+            .await
+            .unwrap();
+        assert!(db.unconfirmed_cards().await.unwrap().is_empty());
+        assert_eq!(
+            db.review_cards_for_episode("plex|one".into())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            db.review_cards_for_episode("plex|two".into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         db.record_review_card(
             "session-one".into(),
             "Episode".into(),
             track,
+            None,
             card,
             (Some(4), Some(3)),
         )
@@ -366,6 +448,9 @@ mod tests {
             .unwrap();
         assert!(!db.mark_reviewed(1, true).await.unwrap());
         let db = AppDatabase::new(path.clone(), None).await.unwrap();
+        let (saved, native) = db.review_tracks(1).await.unwrap().unwrap();
+        assert_eq!(saved.lines[0].text, "対象の文");
+        assert_eq!(native.unwrap().lines[0].text, "Translation");
         let detail = db
             .review_detail("session-one".into())
             .await
@@ -387,6 +472,7 @@ mod tests {
         ));
         let db = AppDatabase::new(path.clone(), None).await.unwrap();
         let event = NewCardEvent {
+            grouped_into: None,
             note_id: 42,
             sentence: "保存した文".into(),
             fields: HashMap::new(),
@@ -441,6 +527,7 @@ mod tests {
                 lines: vec![],
                 offset_ms: 0,
             },
+            None,
             entry.dialog_state(),
             (None, None),
         )

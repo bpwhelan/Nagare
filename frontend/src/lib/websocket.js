@@ -174,6 +174,7 @@ export function handleMessage(msg) {
       break;
 
     case 'review_saved':
+      if (msg.dismiss) pendingCards.update(cards => cards.filter(c => c.event.note_id !== msg.note_id));
       reviewRevision.update(n => n + 1);
       break;
 
@@ -181,7 +182,7 @@ export function handleMessage(msg) {
       if (msg.enhancement_result) {
         const r = msg.enhancement_result;
         reviewRevision.update(n => n + 1);
-        if (r.success) pendingCards.update(cards => cards.filter(c => c.event.note_id !== r.note_id));
+        if (r.success && !r.defaults_applied) pendingCards.update(cards => cards.filter(c => c.event.note_id !== r.note_id));
         console.log('[WS] enhancement_result:', r);
         if (r.success) {
           // No toast — just a brief checkmark next to the connection status.

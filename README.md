@@ -1,5 +1,5 @@
 <p align="center">
-    <img src=".github/assets/icon.png" width="100" height="100" style="border-radius: 20px" alt="nagare" />
+    <img src=".github/assets/icon.png" width="100" height="100" alt="Nagare" />
 </p>
 
 <h1 align="center">Nagare (流れ)</h1>
@@ -140,9 +140,9 @@ cargo build --release
 All configuration is managed through the web UI Config page and stored in `data/nagare.sqlite`. On first run, configure:
 
 1. **Media server** — URL and API key (Emby/Jellyfin), token (Plex), or admin token (AudioBookShelf)
-2. **AnkiConnect** — URL and field mappings (`Sentence`, `SentenceAudio`, `Picture`)
+2. **AnkiConnect** — In **Anki & Media**, enter the URL and map the `Sentence`, `SentenceAudio`, and `Picture` fields. If AnkiConnect has an `apiKey` configured, enter the same value in **API key**. Changing the URL clears the saved key for the previous endpoint.
 3. **Media access** — `auto`, `disk`, or `api` mode; add path mappings if server and Nagare see different file paths
-4. **Tadoku (optional)** — save your Tadoku email and password, then choose manual review, daily sync, or automatic sync. Nagare reuses the saved session and signs in again automatically when it expires. Existing saved emails and passwords are retained when upgrading from the old sign-in system; if you previously saved a username, replace it with your Tadoku email. Sync history and duplicate protection are preserved. Manual review lets you approve or permanently decline individual ready episodes; daily sync defaults to 8 PM Eastern. Automatic sync checks every five minutes and immediately after a playing item unloads. Recent completed episodes, including short anime episodes, sync promptly when they have audio in the configured target language. AudioBookShelf items longer than two hours use the separate high-density long-form path, which requires at least 30 minutes of new playback followed by 30–60 minutes of inactivity for automatic sync. Manual review also offers the current uncredited playback of these long audiobooks as a checkpoint when automatic sync misses them; other media use standard logs. This keeps uninterrupted listening together and prevents stale or wrong-language history from being exported. Items excluded by these automatic rules remain available for manual review. When the review workflow is first enabled, episodes completed after the previous successful sync are queued. Tadoku tags can also be assigned from case-insensitive file-path matches; by default, paths containing `anime` receive the `anime` tag.
+4. **Tadoku (optional)** — save your Tadoku email and password, then choose manual review, daily sync, or automatic sync. Nagare reuses the saved session and signs in again automatically when it expires. Existing saved emails and passwords are retained when upgrading from the old sign-in system; if you previously saved a username, replace it with your Tadoku email. Sync history and duplicate protection are preserved. Manual review lets you approve or permanently decline individual ready episodes; daily sync defaults to 8 PM Eastern. Automatic sync checks every five minutes and immediately after a playing item unloads. Completed episodes, including short anime episodes, wait until the show has had 5 minutes without playback, then sync together when they have audio in the configured target language. Incomplete next episodes also keep the show waiting. Recency is checked against the show's latest activity (within the past hour), so earlier completed episodes in a long viewing session stay in the same log. AudioBookShelf items longer than two hours use the separate high-density long-form path, which requires at least 30 minutes of new playback followed by 5–60 minutes of inactivity for automatic sync. Manual review also offers the current uncredited playback of these long audiobooks as a checkpoint when automatic sync misses them; other media use standard logs. This keeps uninterrupted listening together and prevents stale or wrong-language history from being exported. Items excluded by these automatic rules remain available for manual review. When the review workflow is first enabled, episodes completed after the previous successful sync are queued. Tadoku tags can also be assigned from case-insensitive file-path matches; by default, paths containing `anime` receive the `anime` tag.
 
 ### AudioBookShelf downloaded playback
 
@@ -179,9 +179,17 @@ preferences are configurable in the script's UI.
 
 See [userscript installation and smoke testing](docs/userscript.md).
 
+### Group contexts on a Kiku note
+
+Under **Settings → Anki & Media → Kiku field grouping**, enable **Merge duplicate notes** and set the match field used by your note type (the default is `Expression`). During confirmation or session review, select an older exact match or keep the new note separate. You can also enable automatic merging into the oldest match. Choose front or back ordering, overwrite populated context fields, and whether to delete the new note after the merge. The original keeps its Anki scheduling.
+
+**Repeat encounters** works independently. Enable **Collect more context during playback** and mark a note during confirmation or review, or give it the `gsm_watch` tag in Anki. You can also include specific tags, unvoiced notes, leeches, or new and learning cards. Nagare checks later subtitle cues for the word and skips sentences already on the note. Audio and screenshot limits default to three each. A voiced clip can bring its matching screenshot past the screenshot limit. Set either limit to zero to disable that media type.
+
 ### Review a mining session later
 
 Open **History → Card sessions**, or choose **Review cards** on a watch-history item. Each session keeps the subtitle snapshot and audio track used when its cards were detected. You can search or filter cards, inspect their saved Anki fields, add surrounding subtitle lines, edit the sentence/translation, preview audio and frames, and save a revised clip to Anki. **Reviewed & next** saves progress across reloads and restarts. Unsaved edits stay available when switching between cards in the workspace.
+
+To mine with the browser closed, enable **Settings → Anki & Media → Send default media and fields to Anki on detection**. Nagare applies the default clip and mapped fields to each matched note. To defer the popup on a device, turn off **Show card confirmation while mining** in **Settings → Frontend** or in Companion settings. **History → Review all unconfirmed cards** opens the cross-episode list. **Watch History → Review cards** opens every card for one episode. An automatic enhancement stays unconfirmed until you confirm the card or choose **Reviewed & next**.
 
 **Automatically enhance new cards** uses the existing browser preference and keeps working while that browser is open, including on the review page. Cards are recorded before enhancement completes, so skipped cards, failed attempts, and cards that already had media remain available for review. Failures require a deliberate retry. Changing the media, subtitle/audio track, playback session, or returning after 30 minutes without mining starts another card session. Earlier enhanced notes are imported by title with the subtitle history available at upgrade time; their original session boundaries cannot be reconstructed.
 

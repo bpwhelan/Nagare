@@ -7,8 +7,7 @@
 
   let loading = false;
   let activeTab = 'sessions';
-  let sessions = [], historyFilter = null, error = '';
-  $: visibleSessions = sessions.filter(s => !historyFilter || s.history_id === historyFilter);
+  let sessions = [], error = '';
 
   onMount(loadHistory);
 
@@ -69,11 +68,13 @@
     </button>
   </div>
 
-  <div class="review-intro"><div><h3>Mine now. Review when you're ready.</h3><p>Open a session to review its cards, add subtitle context, and adjust audio.</p></div><label><input type="checkbox" bind:checked={$autoApprove} /> Automatically enhance new cards<small>While this browser stays open</small></label></div>
+  <div class="review-intro"><div><h3>Post-session review</h3><p>Open a card session below, or review unconfirmed cards from every episode.</p></div>
+    <button on:click={() => navigate('/review/unconfirmed')}>Review all unconfirmed cards ({sessions.reduce((total, s) => total + s.card_count - s.reviewed_count, 0)})</button>
+    <label><input type="checkbox" bind:checked={$autoApprove} /> Automatically enhance new cards<small>While this browser stays open</small></label></div>
   {#if error}<p class="history-error" role="alert">{error}</p>{/if}
 
   <div class="history-tabs" role="tablist">
-    <button class="tab" class:active={activeTab === 'sessions'} role="tab" aria-selected={activeTab === 'sessions'} on:click={() => { activeTab = 'sessions'; historyFilter = null; }}>Card sessions <span class="tab-count">{sessions.length}</span></button>
+    <button class="tab" class:active={activeTab === 'sessions'} role="tab" aria-selected={activeTab === 'sessions'} on:click={() => activeTab = 'sessions'}>Card sessions <span class="tab-count">{sessions.length}</span></button>
     <button
       class="tab"
       class:active={activeTab === 'mined'}
@@ -101,9 +102,8 @@
   </div>
 
   {#if activeTab === 'sessions'}
-    {#if historyFilter}<button class="clear-filter" on:click={() => historyFilter = null}>← All sessions</button>{/if}
     <div class="history-list">
-      {#each visibleSessions as session (session.id)}
+      {#each sessions as session (session.id)}
         <button class="history-item review-session" on:click={() => navigate(`/review/${encodeURIComponent(session.id)}`)}>
           <div class="item-header"><div class="item-title">{session.title}</div><span class="review-arrow">→</span></div>
           <div class="item-meta"><span>{new Date(session.created_at).toLocaleString()}</span><span>{session.card_count} cards · {session.enhanced_count} enhanced</span></div>
@@ -124,7 +124,7 @@
             <button class="history-item mined-item" on:click={() => handleOpenMined(item)}>
               <div class="item-header">
                 <div class="item-title">{item.title}</div>
-                <span class="item-server">note #{item.note_id}</span>
+                <span class="item-server">note #{item.grouped_into ?? item.note_id}</span>
               </div>
               <div class="item-preview">{plainText(item.sentence)}</div>
               <div class="item-meta">
@@ -158,7 +158,7 @@
                 {/if}
                 <span class="meta-time">{timeAgo(item.last_seen)}</span>
               </div>
-              <div class="watch-actions"><button on:click={() => navigate(`/history/${encodeURIComponent(item.history_id)}/mine`)}>Mine words</button><button on:click={() => handleActivate(item)}>Open subtitles</button><button on:click={() => { historyFilter = item.history_id; activeTab = 'sessions'; }}>Review cards ({sessions.filter(s => s.history_id === item.history_id).reduce((n,s) => n + s.card_count, 0)})</button></div>
+              <div class="watch-actions"><button on:click={() => navigate(`/history/${encodeURIComponent(item.history_id)}/mine`)}>Mine words</button><button on:click={() => handleActivate(item)}>Open subtitles</button><button on:click={() => navigate('/review/' + encodeURIComponent('episode:' + item.history_id))}>Review cards ({sessions.filter(s => s.history_id === item.history_id).reduce((n,s) => n + s.card_count, 0)})</button></div>
             </div>
           {/each}
         </div>
@@ -171,9 +171,10 @@
   .review-intro { border:1px solid var(--border); border-radius:10px; padding:20px; margin:16px 0 24px; background:var(--bg-secondary); display:grid; gap:16px; }
   .review-intro h3 { font-size:17px; margin-bottom:6px; } .review-intro p { font-size:13px; color:var(--text-secondary); line-height:1.7; }
   .review-intro label { font-size:13px; } .review-intro input { accent-color:#80d9c0; margin-right:6px; } .review-intro small { display:block; font-size:11px; color:var(--text-secondary); margin:5px 0 0 23px; }
-  .review-session { padding:20px; gap:10px; } .review-arrow { font-size:20px; color:#80d9c0; } .session-progress { display:flex; align-items:center; gap:15px; margin-top:6px; } .session-progress progress { height:5px; flex:1; accent-color:#80d9c0; } .session-progress span { font-size:11px; color:var(--text-secondary); } .watch-actions { display:flex; gap:8px; margin-top:8px; } .watch-actions button { font-size:12px; } .clear-filter { margin-bottom:14px; } .history-error { color:#ffabab; margin:16px 0; }
+  .review-session { padding:20px; gap:10px; } .review-arrow { font-size:20px; color:#80d9c0; } .session-progress { display:flex; align-items:center; gap:15px; margin-top:6px; } .session-progress progress { height:5px; flex:1; accent-color:#80d9c0; } .session-progress span { font-size:11px; color:var(--text-secondary); } .watch-actions { display:flex; gap:8px; margin-top:8px; } .watch-actions button { font-size:12px; } .history-error { color:#ffabab; margin:16px 0; }
   .history-page {
     padding: 1rem;
+    width: 100%;
     max-width: 800px;
     margin: 0 auto;
     overflow-y: auto;

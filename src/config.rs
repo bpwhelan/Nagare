@@ -161,13 +161,83 @@ pub struct AudiobookshelfConfig {
     pub media_filter: MediaFilterConfig,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupOrder {
+    #[default]
+    Front,
+    Back,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupingSettings {
+    pub enabled: bool,
+    pub match_field: String,
+    pub furigana_field: String,
+    pub additional_fields: Vec<String>,
+    pub auto_merge: bool,
+    pub order: GroupOrder,
+    pub overwrite: bool,
+    pub delete_duplicate: bool,
+    pub encounters: Encounters,
+}
+impl Default for GroupingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            match_field: "Expression".into(),
+            furigana_field: "SentenceFurigana".into(),
+            additional_fields: ["SentenceTranslation", "MiscInfo", "Tag"]
+                .map(String::from)
+                .into(),
+            auto_merge: false,
+            order: GroupOrder::Front,
+            overwrite: false,
+            delete_duplicate: true,
+            encounters: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Encounters {
+    pub enabled: bool,
+    pub tags: Vec<String>,
+    pub unvoiced: bool,
+    pub leeches: bool,
+    pub young: bool,
+    pub audio: usize,
+    pub screenshots: usize,
+}
+impl Default for Encounters {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tags: vec![],
+            unvoiced: false,
+            leeches: false,
+            young: false,
+            audio: 3,
+            screenshots: 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnkiConfig {
     #[serde(default = "default_ankiconnect_url")]
     pub url: String,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+
     #[serde(default)]
     pub fields: AnkiFieldMapping,
+
+    #[serde(default)]
+    pub grouping: GroupingSettings,
 
     /// Tags to add to every enriched card
     #[serde(default)]
@@ -245,6 +315,9 @@ pub struct PathMapping {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MiningConfig {
+    #[serde(default)]
+    pub send_defaults_on_detection: bool,
+
     #[serde(default = "default_audio_start_offset_ms")]
     pub audio_start_offset_ms: i64,
 
@@ -684,7 +757,9 @@ impl Default for AnkiConfig {
     fn default() -> Self {
         Self {
             url: default_ankiconnect_url(),
+            api_key: None,
             fields: AnkiFieldMapping::default(),
+            grouping: Default::default(),
             add_tags: Vec::new(),
             skip_confirmation_tags: Vec::new(),
             remove_tags: Vec::new(),
@@ -715,6 +790,7 @@ impl Default for AnkiFieldMapping {
 impl Default for MiningConfig {
     fn default() -> Self {
         Self {
+            send_defaults_on_detection: false,
             audio_start_offset_ms: default_audio_start_offset_ms(),
             audio_end_offset_ms: default_audio_end_offset_ms(),
             audio_codec: default_audio_codec(),

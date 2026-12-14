@@ -460,9 +460,9 @@ async fn backfills_every_item_and_a_second_pass_does_not_write() {
     book.server_kind = MediaServerKind::Audiobookshelf;
     book.duration_ms = Some(20_000_000);
     book.audio_languages = vec!["eng".into()];
-    fixture
-        .save(vec![entry("partial", 90_000), entry("zero", 0), book])
-        .await;
+    let mut partial = entry("partial", 90_000);
+    partial.audio_languages = vec!["und".into()];
+    fixture.save(vec![partial, entry("zero", 0), book]).await;
     let first = fixture.sync().await;
     assert!(first.last_error.is_none(), "{:?}", first.last_error);
     assert_eq!(
@@ -480,6 +480,7 @@ async fn backfills_every_item_and_a_second_pass_does_not_write() {
             .any(|log| log.activity_type == "Listening" && log.duration_minutes == 150)
     );
     assert!(data.media.iter().any(|media| media.language == "English"));
+    assert!(data.media.iter().any(|media| media.language == "Japanese"));
     assert!(data.logs.iter().all(|log| log.date == "2026-04-16"));
     assert_eq!(first.report.media_only_items, 1);
     assert!(data.logs.iter().all(|log| log.duration_minutes > 0));

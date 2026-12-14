@@ -19,15 +19,33 @@ export function formatTimeFull(ms) {
 }
 
 /**
- * Native (comprehension-language) subtitle lines that temporally overlap the
- * range [startMs, endMs]. Used to reveal the native text under a target line.
+ * Align the native track once per track change. Prefix maxima let us skip
+ * expired cues even when native subtitles overlap or have nested end times.
+ * @param {{start_ms:number,end_ms:number}[]} lines
  * @param {{start_ms:number,end_ms:number,text:string}[]} nativeLines
- * @param {number} startMs
- * @param {number} endMs
  */
-export function nativeLinesForRange(nativeLines, startMs, endMs) {
-  if (!nativeLines || !nativeLines.length || startMs == null || endMs == null) return [];
-  return nativeLines.filter((line) => line.start_ms <= endMs && line.end_ms >= startMs);
+export function alignNativeSubtitles(lines, nativeLines) {
+  if (!nativeLines.length) return [];
+  let latestEnd = -Infinity;
+  const latestEnds = nativeLines.map(line => latestEnd = Math.max(latestEnd, line.end_ms));
+  const ordered = nativeLines.every((line, i) => !i || nativeLines[i - 1].start_ms <= line.start_ms);
+  return lines.map(({ start_ms, end_ms }) => {
+    if (start_ms == null || end_ms == null) return '';
+    let low = 0;
+    let high = latestEnds.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (latestEnds[mid] < start_ms) low = mid + 1;
+      else high = mid;
+    }
+    const text = [];
+    for (let i = low; i < nativeLines.length; i++) {
+      const cue = nativeLines[i];
+      if (ordered && cue.start_ms > end_ms) break;
+      if (cue.start_ms <= end_ms && cue.end_ms >= start_ms) text.push(cue.text);
+    }
+    return text.join('\n');
+  });
 }
 
 /**

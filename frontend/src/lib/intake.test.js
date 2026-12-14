@@ -28,3 +28,11 @@ test('cards that already have media confirm receipt without an enhancement popup
   assert.equal(get(stores.ankiNotice),3);
   assert.deepEqual(get(stores.pendingCards).map(c=>c.event.note_id),[2]);
 });
+
+test('a defaults result keeps the follow-up edit until an explicit confirmation dismisses it', () => {
+  send({type:'new_card', new_card:card(4, 'defaults_applied')});
+  send({type:'enhancement_result', enhancement_result:{note_id:4, success:true, defaults_applied:true}});
+  assert.ok(get(stores.pendingCards).some(c => c.event.note_id === 4));
+  send({type:'review_saved', note_id:4, dismiss:true});
+  assert.ok(!get(stores.pendingCards).some(c => c.event.note_id === 4));
+});

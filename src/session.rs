@@ -1,4 +1,7 @@
 use crate::config::{Config, MediaServerKind};
+use crate::language::{
+    language_alias_group, language_matches, language_matches_target, normalize_language_tag,
+};
 use crate::media_server::{
     ItemInfo, MediaLibrary, MediaServer, MediaStream, NowPlaying, ServerMap, Session, StreamType,
     SubtitleFormat,
@@ -172,9 +175,7 @@ pub struct HistoryEntry {
     pub file_path: Option<String>,
     pub duration_ms: Option<i64>,
     pub subtitle_count: usize,
-    /// Audio language tags reported by the media server. Automatic Tadoku
-    /// exports use these to ensure the item matches the configured target
-    /// language; entries without a known matching stream stay manual-only.
+    /// Original audio language tags reported by the media server.
     #[serde(default)]
     pub audio_languages: Vec<String>,
     pub last_position_ms: i64,
@@ -547,7 +548,7 @@ impl SessionManager {
         // Multiple tracks — try target language match.
         if let Some(track) = tracks
             .iter()
-            .find(|t| Self::language_matches_target(t.language.as_deref(), target_lang))
+            .find(|t| language_matches_target(t.language.as_deref(), target_lang))
         {
             return (Some(track.index), AudioTrackResolution::AutoLanguage);
         }
@@ -731,7 +732,7 @@ impl SessionManager {
     }
 
     /// Queue a Tadoku eligibility check after the media server unloads the
-    /// current item. Long-form playback still waits for its inactivity window.
+    /// current item. Shows and long-form playback still wait for inactivity.
     fn queue_automatic_tadoku_export(&self) {
         let config = self.config.clone();
         let db = self.db.clone();
@@ -934,87 +935,13 @@ impl SessionManager {
             )
     }
 
-    fn normalize_language_tag(value: &str) -> String {
-        value
-            .trim()
-            .to_ascii_lowercase()
-            .replace('_', "-")
-            .chars()
-            .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
-            .collect()
-    }
-
-    fn language_alias_group(language: &str) -> Option<&'static [&'static str]> {
-        match language {
-            "ja" | "jp" | "jpn" | "japanese" => Some(&["ja", "jp", "jpn", "japanese"]),
-            "en" | "eng" | "english" => Some(&["en", "eng", "english"]),
-            "es" | "spa" | "spanish" => Some(&["es", "spa", "spanish"]),
-            "de" | "ger" | "deu" | "german" => Some(&["de", "ger", "deu", "german"]),
-            "fr" | "fre" | "fra" | "french" => Some(&["fr", "fre", "fra", "french"]),
-            "it" | "ita" | "italian" => Some(&["it", "ita", "italian"]),
-            "pt" | "por" | "portuguese" => Some(&["pt", "por", "portuguese"]),
-            "zh" | "zho" | "chi" | "chinese" => Some(&["zh", "zho", "chi", "chinese"]),
-            "ko" | "kor" | "korean" => Some(&["ko", "kor", "korean"]),
-            "ru" | "rus" | "russian" => Some(&["ru", "rus", "russian"]),
-            "ar" | "ara" | "arabic" => Some(&["ar", "ara", "arabic"]),
-            "tr" | "tur" | "turkish" => Some(&["tr", "tur", "turkish"]),
-            "pl" | "pol" | "polish" => Some(&["pl", "pol", "polish"]),
-            "nl" | "dut" | "nld" | "dutch" => Some(&["nl", "dut", "nld", "dutch"]),
-            "sv" | "swe" | "swedish" => Some(&["sv", "swe", "swedish"]),
-            "no" | "nor" | "norwegian" => Some(&["no", "nor", "norwegian"]),
-            "da" | "dan" | "danish" => Some(&["da", "dan", "danish"]),
-            "fi" | "fin" | "finnish" => Some(&["fi", "fin", "finnish"]),
-            "cs" | "cze" | "ces" | "czech" => Some(&["cs", "cze", "ces", "czech"]),
-            "el" | "gre" | "ell" | "greek" => Some(&["el", "gre", "ell", "greek"]),
-            "ro" | "rum" | "ron" | "romanian" => Some(&["ro", "rum", "ron", "romanian"]),
-            "hu" | "hun" | "hungarian" => Some(&["hu", "hun", "hungarian"]),
-            "vi" | "vie" | "vietnamese" => Some(&["vi", "vie", "vietnamese"]),
-            "th" | "tha" | "thai" => Some(&["th", "tha", "thai"]),
-            "id" | "ind" | "indonesian" => Some(&["id", "ind", "indonesian"]),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn language_matches_target(language: Option<&str>, target_lang: &str) -> bool {
-        let Some(language) = language else {
-            return false;
-        };
-
-        let normalized_language = Self::normalize_language_tag(language);
-        let normalized_target = Self::normalize_language_tag(target_lang);
-        if normalized_language.is_empty() || normalized_target.is_empty() {
-            return false;
-        }
-
-        if normalized_language == normalized_target {
-            return true;
-        }
-
-        let language_base = normalized_language
-            .split('-')
-            .next()
-            .unwrap_or(normalized_language.as_str());
-        let target_base = normalized_target
-            .split('-')
-            .next()
-            .unwrap_or(normalized_target.as_str());
-        if language_base == target_base {
-            return true;
-        }
-
-        Self::language_alias_group(language_base)
-            .zip(Self::language_alias_group(target_base))
-            .map(|(left, right)| left == right)
-            .unwrap_or(false)
-    }
-
     fn is_language_metadata_token(token: &str) -> bool {
-        let normalized = Self::normalize_language_tag(token);
+        let normalized = normalize_language_tag(token);
         if normalized.is_empty() {
             return false;
         }
 
-        if Self::language_alias_group(normalized.as_str()).is_some() {
+        if language_alias_group(normalized.as_str()).is_some() {
             return true;
         }
 
@@ -1185,7 +1112,7 @@ impl SessionManager {
         ];
 
         for token in suffix.split('.') {
-            let normalized = Self::normalize_language_tag(token);
+            let normalized = normalize_language_tag(token);
             if normalized.is_empty() || ignored_tokens.contains(&normalized.as_str()) {
                 continue;
             }
@@ -1450,14 +1377,15 @@ impl SessionManager {
 
         if let Some(candidate) = candidates.iter().find(|candidate| {
             candidate.source == SubtitleCandidateSource::Sidecar
-                && Self::language_matches_target(candidate.language.as_deref(), target_lang)
+                && language_matches_target(candidate.language.as_deref(), target_lang)
         }) {
             return (Some(candidate.clone()), SubtitleSelectionMode::Auto);
         }
 
-        if let Some(candidate) = candidates.iter().find(|candidate| {
-            Self::language_matches_target(candidate.language.as_deref(), target_lang)
-        }) {
+        if let Some(candidate) = candidates
+            .iter()
+            .find(|candidate| language_matches_target(candidate.language.as_deref(), target_lang))
+        {
             return (Some(candidate.clone()), SubtitleSelectionMode::Auto);
         }
 
@@ -2257,15 +2185,13 @@ impl SessionManager {
                 let sidecar_fallback = if let Some(track_candidate) = candidate {
                     fallback_candidates.iter().find(|sidecar| {
                         track_candidate.source == SubtitleCandidateSource::Server
-                            && (Self::language_matches_target(
-                                sidecar.language.as_deref(),
-                                target_lang,
-                            ) || (track_candidate.language.is_some()
-                                && sidecar.language == track_candidate.language))
+                            && (language_matches_target(sidecar.language.as_deref(), target_lang)
+                                || (track_candidate.language.is_some()
+                                    && sidecar.language == track_candidate.language))
                     })
                 } else {
                     fallback_candidates.iter().find(|sidecar| {
-                        Self::language_matches_target(sidecar.language.as_deref(), target_lang)
+                        language_matches_target(sidecar.language.as_deref(), target_lang)
                     })
                 }
                 .or_else(|| {
@@ -2343,7 +2269,7 @@ impl SessionManager {
             .await
             .iter()
             .filter(|c| Some(c.id.as_str()) != target_candidate_id)
-            .filter(|c| Self::language_matches_target(c.language.as_deref(), native_lang))
+            .filter(|c| language_matches(c.language.as_deref(), native_lang))
             .cloned()
             .collect();
 
@@ -3337,7 +3263,7 @@ mod tests {
         let mut sessions = [
             playback_session("older-target", false, "jpn", Some(80_000)),
             playback_session("newer-other", false, "eng", Some(99_000)),
-            playback_session("newer-target", false, "jpn", Some(90_000)),
+            playback_session("newer-target", false, "und", Some(90_000)),
         ];
 
         sessions.sort_by(|left, right| compare_auto_session_priority(left, right, "jpn"));

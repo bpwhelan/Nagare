@@ -1,22 +1,36 @@
 <script>
-  import { afterUpdate, onDestroy, tick } from 'svelte';
-  import { subtitles, nativeSubtitles, subtitleCandidates, selectedSubtitleCandidateId, subtitleSelectionMode, subtitleOffsetMs, subtitleLoading, activeHistoryItemId, activeLineIndex, timelineRecenterRequest, positionMs, pauseOnHover, pauseOnSeek, disableSubtitleSeeking, isPlaying, sessionState, showErrorToast, setOptimisticPosition, setOptimisticPlayState, applySubtitlePayload, yomitanPopupVisible, nowPlayingTitle, showNativeSubtitles, showDownloadButton } from './stores.js';
+  import { onMount, onDestroy, tick } from 'svelte';
+  import { subtitles, nativeSubtitles, subtitleCandidates, selectedSubtitleCandidateId, subtitleSelectionMode, subtitleOffsetMs, subtitleLoading, activeHistoryItemId, activeLineIndex, positionMs, pauseOnHover, pauseOnSeek, disableSubtitleSeeking, isPlaying, sessionState, showErrorToast, setOptimisticPosition, setOptimisticPlayState, applySubtitlePayload, yomitanPopupVisible, nowPlayingTitle, showNativeSubtitles, showDownloadButton, audioTracks } from './stores.js';
   import { fireSeek, firePlayPause, playPause, selectSubtitleTrack, setSubtitleOffset } from './api.js';
-  import { formatTime, nativeLinesForRange } from './utils.js';
+  import { alignNativeSubtitles } from './utils.js';
   import AudioTrackSelector from './AudioTrackSelector.svelte';
+  import { subtitleRows } from './subtitleRows.js';
 
-  const newLineCharacter = '\n';
+  export let visible = true;
 
+  const FOLLOW_IDLE_MS = 6000;
+  const heldInputs = new Set();
+  let idleTimer;
+  let idleDeadline = 0;
+  let interacting = false;
+  let hasSelection = false;
+  let pageVisible = !document.hidden;
+  let windowFocused = document.hasFocus();
+  let browserFind = false;
   let container;
-  let autoScroll = true;
-  let userScrolling = false;
-  let scrollTimeout;
-  let programmaticScrollUntil = 0;
-  let lastRecenterRequest = 0;
+  let linesNode;
+  let followEnabled = true;
+  let expectedScrollTop = 0;
+  let readingTop = 0;
+  let followFrame;
   let controlsExpanded = false;
+  let searchOpen = false;
+  let searchButton;
+  let searchInput;
+  let query = '';
+  let matchNumber = 0;
   let dismissingPopupPointerId = null;
   let consumeNextLineClick = false;
-  let wasSubtitleLoading = false;
 
   // Track whether we paused due to hover so we can resume on leave
   let pausedByHover = false;
@@ -31,60 +45,184 @@
     : 'Auto-select';
   $: showSubtitleSelector = !$activeHistoryItemId && $subtitleCandidates.length > 0;
   $: isSubtitleLoading = $subtitleLoading;
+  $: following = followEnabled && visible && pageVisible && !interacting &&
+    !searchOpen && !(browserFind && !windowFocused) && !hasSelection && !$yomitanPopupVisible;
 
-  afterUpdate(() => {
-    if (wasSubtitleLoading && !isSubtitleLoading) {
-      recenterAfterSubtitleLoad();
+  function scrollToLine(index, center = false) {
+    const row = linesNode?.children[index];
+    if (!row || !container.clientHeight) return;
+    const viewport = container.getBoundingClientRect();
+    const cue = row.getBoundingClientRect();
+    const inset = Math.min(40, viewport.height * 0.1);
+    if (!center && cue.top >= viewport.top + inset && cue.bottom <= viewport.bottom - inset) return;
+    // Keep the beginning of a very tall cue readable.
+    const offset = cue.top - viewport.top - Math.max(0, (viewport.height - cue.height) / 2);
+    container.scrollTop += offset;
+    expectedScrollTop = container.scrollTop;
+  }
+
+  export function refreshFollow() {
+    cancelAnimationFrame(followFrame);
+    followFrame = requestAnimationFrame(() => {
+      if (following && $activeLineIndex != null) scrollToLine($activeLineIndex);
+    });
+  }
+
+  $: if (linesNode && following && $activeLineIndex != null) refreshFollow();
+
+  function finishInteraction() {
+    idleTimer = undefined;
+    if (heldInputs.size) return; // The release event starts a fresh grace period.
+    const remaining = idleDeadline - performance.now();
+    if (remaining > 0) idleTimer = setTimeout(finishInteraction, remaining);
+    else interacting = false;
+  }
+
+  function noteActivity() {
+    if (!followEnabled || !visible || !pageVisible) return;
+    interacting = true;
+    idleDeadline = performance.now() + FOLLOW_IDLE_MS;
+    // One timeout even during continuous pointer movement or momentum scrolling.
+    if (idleTimer === undefined) idleTimer = setTimeout(finishInteraction, FOLLOW_IDLE_MS);
+  }
+
+  function handleInput(event) {
+    if (!visible || !pageVisible || !followEnabled) return;
+    if (event.type === 'pointerdown') {
+      browserFind = false;
+      heldInputs.add(event.pointerId);
     }
-    wasSubtitleLoading = isSubtitleLoading;
+    if (event.type === 'pointerup' || event.type === 'pointercancel') heldInputs.delete(event.pointerId);
+    // A native pan cancels pointer events while the finger is still on the screen.
+    if (event.touches) {
+      if (event.touches.length) heldInputs.add('touch');
+      else heldInputs.delete('touch');
+    }
+    if (event.type === 'keydown') {
+      browserFind = event.key === 'F3' || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f');
+      if (browserFind) heldInputs.clear(); // Browser chrome can consume the keyup.
+      else if (event.code) heldInputs.add(event.code);
+    }
+    if (event.type === 'keyup') heldInputs.delete(event.code);
+    noteActivity();
+  }
+
+  function syncFocus() {
+    pageVisible = !document.hidden;
+    windowFocused = document.hasFocus();
+    if (windowFocused) browserFind = false;
+    else {
+      // A visible second-monitor timeline can still follow. Release inputs
+      // whose matching keyup or pointerup may land in another window.
+      heldInputs.clear();
+      if (interacting) noteActivity();
+    }
+  }
+
+  function clearInteraction() {
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+    heldInputs.clear();
+    interacting = false;
+  }
+
+  // Releases may go to another window or occur while the sidebar is hidden.
+  $: if (!pageVisible || !visible || !followEnabled) clearInteraction();
+
+  onMount(() => {
+    const controller = new AbortController();
+    const options = { capture: true, passive: true, signal: controller.signal };
+    // Capture also sees input on the host player outside the Companion's shadow root.
+    for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'touchstart', 'touchend', 'touchcancel', 'keydown', 'keyup', 'wheel']) {
+      window.addEventListener(type, handleInput, options);
+    }
+    return () => controller.abort();
   });
 
-  $: if ($activeLineIndex != null && autoScroll && container) {
-    scrollToLine($activeLineIndex);
-  }
-
-  $: if ($timelineRecenterRequest !== lastRecenterRequest) {
-    lastRecenterRequest = $timelineRecenterRequest;
-    if ($timelineRecenterRequest > 0 && $activeLineIndex != null && autoScroll && container) {
-      clearTimeout(scrollTimeout);
-      userScrolling = false;
-      requestAnimationFrame(() => {
-        scrollToLine($activeLineIndex, { force: true, behavior: 'auto' });
-      });
-    }
-  }
-
-  function scrollToLine(index, { force = false, behavior = 'smooth' } = {}) {
-    if (!container || (!force && userScrolling)) return;
-    const el = container.querySelector(`[data-index="${index}"]`);
-    if (el) {
-      const containerRect = container.getBoundingClientRect();
-      const elRect = el.getBoundingClientRect();
-      const offset = elRect.top - containerRect.top - (containerRect.height / 2) + (elRect.height / 2);
-      programmaticScrollUntil = Date.now() + (behavior === 'smooth' ? 1000 : 200);
-      container.scrollTo({ top: container.scrollTop + offset, behavior });
-    }
-  }
-
-  async function recenterAfterSubtitleLoad() {
-    // `tick` waits for the large subtitle list to be inserted. The animation
-    // frame then guarantees layout is available before querying the active row.
-    await tick();
-    await new Promise(resolve => requestAnimationFrame(resolve));
-    if ($activeLineIndex == null || !container) return;
-
-    clearTimeout(scrollTimeout);
-    userScrolling = false;
-    scrollToLine($activeLineIndex, { force: true, behavior: 'auto' });
+  function syncSelection() {
+    hasSelection = Boolean(selectionInTranscript());
   }
 
   function handleScroll() {
-    if (Date.now() < programmaticScrollUntil) return;
-    userScrolling = true;
-    clearTimeout(scrollTimeout);
-    scrollTimeout = setTimeout(() => {
-      userScrolling = false;
-    }, 3000);
+    if (!linesNode) return;
+    readingTop = container.scrollTop;
+    const expected = Math.min(expectedScrollTop, container.scrollHeight - container.clientHeight);
+    if (Math.abs(readingTop - expected) > 1) noteActivity();
+    expectedScrollTop = readingTop;
+  }
+
+  function restoreReadingPosition(node) {
+    if (!following) {
+      node.parentElement.scrollTop = readingTop;
+      expectedScrollTop = node.parentElement.scrollTop;
+    }
+  }
+
+  function selectionInTranscript() {
+    const selection = linesNode?.getRootNode().getSelection?.() ?? window.getSelection();
+    return selection && !selection.isCollapsed &&
+      (linesNode?.contains(selection.anchorNode) || linesNode?.contains(selection.focusNode));
+  }
+
+  export function followPlayback() {
+    searchOpen = false;
+    query = '';
+    clearInteraction();
+    followEnabled = true;
+    scrollToLine($activeLineIndex, true);
+  }
+
+  async function toggleSearch() {
+    searchOpen = !searchOpen;
+    query = '';
+    matchNumber = 0;
+    if (searchOpen) {
+      await tick();
+      searchInput?.focus({ preventScroll: true });
+    } else {
+      searchButton?.focus({ preventScroll: true });
+    }
+  }
+
+  // Index only while Find is open. The inert template decodes subtitle markup
+  // and ruby base text without changing the selectable, dictionary-annotated rows.
+  function searchIndex(lines) {
+    const template = document.createElement('template');
+    return lines.map(({ text }) => {
+      if (/[<&]/.test(text)) {
+        template.innerHTML = text;
+        template.content.querySelectorAll('rt, rp').forEach(reading => reading.remove());
+        text = template.content.textContent;
+      }
+      return text.normalize('NFKC').toLowerCase();
+    });
+  }
+
+  $: indexedText = searchOpen ? searchIndex($subtitles) : [];
+  $: needle = query.trim().normalize('NFKC').toLowerCase();
+  $: matches = needle ? indexedText.reduce((indices, text, index) => {
+    if (text.includes(needle)) indices.push(index);
+    return indices;
+  }, []) : [];
+  $: matchIndex = matches[Math.min(matchNumber, matches.length - 1)] ?? null;
+
+  async function findText(event) {
+    query = event.currentTarget.value;
+    matchNumber = 0;
+    await tick();
+    if (matchIndex != null) scrollToLine(matchIndex, true);
+  }
+
+  function stepMatch(direction) {
+    if (!matches.length) return;
+    matchNumber = (Math.min(matchNumber, matches.length - 1) + direction + matches.length) % matches.length;
+    scrollToLine(matches[matchNumber], true);
+  }
+
+  function searchKey(event) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape') toggleSearch();
+    if (event.key === 'Enter') stepMatch(event.shiftKey ? -1 : 1);
   }
 
   async function handleSubtitleTrackChange(event) {
@@ -110,6 +248,8 @@
   let offsetBusy = false;
 
   $: offsetSupported = !$activeHistoryItemId && !isSubtitleLoading && $subtitles.length > 0;
+  $: canDownload = !isSubtitleLoading && $subtitles.length > 0 && $showDownloadButton;
+  $: showOptions = showSubtitleSelector || offsetSupported || canDownload || (!$activeHistoryItemId && $audioTracks.length > 1);
   $: offsetLabel = formatOffset($subtitleOffsetMs);
 
   function formatOffset(ms) {
@@ -210,6 +350,7 @@
 
   function handleLineClick(line) {
     if (shouldIgnoreLineInteraction()) return;
+    if (selectionInTranscript()) return;
 
     const shouldSeek = !$disableSubtitleSeeking;
     const shouldPause = $pauseOnSeek && $isPlaying;
@@ -263,19 +404,13 @@
   }
 
   onDestroy(() => {
+    clearTimeout(idleTimer);
+    cancelAnimationFrame(followFrame);
     if (pausedByHover && remoteControlAvailable) {
       playPause(false);
       pausedByHover = false;
     }
   });
-
-  function getLineClass(index, activeIndex, posMs) {
-    if (index === activeIndex) return 'line active';
-    const line = $subtitles[index];
-    if (!line) return 'line';
-    if (line.end_ms < posMs) return 'line past';
-    return 'line future';
-  }
 
   // Format milliseconds as an SRT timestamp: HH:MM:SS,mmm
   function srtTimestamp(ms) {
@@ -316,64 +451,46 @@
   // Empty array when no native track is loaded (e.g. history view) or when the
   // user has hidden the secondary subtitle. Clearing the array also removes the
   // per-line toggle and the `has-native` styling, since both key off it.
-  $: nativeTextByLine = $showNativeSubtitles && $nativeSubtitles.length
-    ? $subtitles.map((line) =>
-        nativeLinesForRange($nativeSubtitles, line.start_ms, line.end_ms)
-          .map((n) => n.text)
-          .join('\n')
-      )
-    : [];
-
-  // Indices whose native text the user has explicitly toggled on (touch / click).
-  let nativeShown = new Set();
-  // Index currently hovered via the toggle glyph (desktop reveal only).
-  let hoveredNativeIndex = null;
-
-  function nativeVisible(index, shown, hovered) {
-    return shown.has(index) || hovered === index;
-  }
-
-  function toggleNative(index) {
-    if (nativeShown.has(index)) {
-      nativeShown.delete(index);
-    } else {
-      nativeShown.add(index);
-    }
-    nativeShown = new Set(nativeShown); // reassign to trigger reactivity
-  }
-
-  // Drop toggled indices when the track changes so stale ids don't leak across items.
-  $: if ($nativeSubtitles) {
-    nativeShown = new Set();
-    hoveredNativeIndex = null;
-  }
+  $: nativeTextByLine = $showNativeSubtitles ? alignNativeSubtitles($subtitles, $nativeSubtitles) : [];
 </script>
 
-<div class="timeline-container" class:navigation-disabled={$yomitanPopupVisible} bind:this={container} on:scroll={handleScroll} aria-busy={isSubtitleLoading}>
-  {#if showSubtitleSelector || $subtitles.length > 0 || isSubtitleLoading}
+<svelte:window on:blur={syncFocus} on:focus={syncFocus} />
+<svelte:document on:visibilitychange={syncFocus} on:selectionchange={syncSelection} />
+
+  {#if showOptions || $subtitles.length > 0 || isSubtitleLoading}
     <div class="controls" class:controls-collapsed={!controlsExpanded}>
       <div class="controls-summary">
-        <button class="controls-toggle" on:click={() => controlsExpanded = !controlsExpanded} title={controlsExpanded ? 'Collapse track options' : 'Expand track options'}>
-          {controlsExpanded ? '▾' : '▸'}
-        </button>
-        <label class="auto-scroll-toggle">
-          <input type="checkbox" bind:checked={autoScroll} />
-          Auto-scroll
-        </label>
         <span class="line-count">
           {#if isSubtitleLoading}
             Loading…
           {:else}
-            {$subtitles.length} lines
+            {$subtitles.length.toLocaleString()} {$subtitles.length === 1 ? 'line' : 'lines'}
           {/if}
         </span>
-        {#if !isSubtitleLoading && $subtitles.length > 0 && $showDownloadButton}
-          <button class="download-btn" on:click={downloadSubtitles} title="Download current subtitle as .srt">
-            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3v9" /><path d="M6 9l4 4 4-4" /><path d="M4 16h12" /></svg>
-            Download
+        {#if $subtitles.length}
+          <label class="follow-toggle" class:following title={followEnabled ? (following ? 'Following the current subtitle' : 'Following resumes automatically after interaction') : 'Return to the current line and follow playback'}>
+            <input type="checkbox" checked={followEnabled} on:change={e => e.currentTarget.checked ? followPlayback() : followEnabled = false} />
+            Follow playback
+          </label>
+          <button class="tool-btn" bind:this={searchButton} aria-expanded={searchOpen} on:click={toggleSearch}>
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
+            Find
+          </button>
+        {/if}
+        {#if showOptions}
+          <button class="tool-btn controls-toggle" aria-expanded={controlsExpanded} on:click={() => controlsExpanded = !controlsExpanded}>
+            Options <span aria-hidden="true">{controlsExpanded ? '▴' : '▾'}</span>
           </button>
         {/if}
       </div>
+      {#if searchOpen}
+        <div class="find-bar" role="search" aria-label="Subtitle search">
+          <input type="search" bind:this={searchInput} value={query} on:input={findText} on:keydown={searchKey} aria-label="Find in subtitles" placeholder="Find in subtitles…" />
+          <span class="find-count" role="status">{needle ? (matches.length ? `${Math.min(matchNumber + 1, matches.length)} / ${matches.length}` : 'No matches') : ''}</span>
+          <button class="tool-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!matches.length} on:click={() => stepMatch(-1)}>↑</button>
+          <button class="tool-btn" aria-label="Next match" title="Next match (Enter)" disabled={!matches.length} on:click={() => stepMatch(1)}>↓</button>
+        </div>
+      {/if}
       <div class="controls-detail">
         {#if showSubtitleSelector}
           <label class="track-picker">
@@ -403,10 +520,15 @@
         {#if !$activeHistoryItemId}
           <AudioTrackSelector />
         {/if}
+        {#if canDownload}
+          <button class="tool-btn" on:click={downloadSubtitles} title="Download current subtitle as .srt">Download .srt</button>
+        {/if}
       </div>
     </div>
   {/if}
 
+<section class="timeline-container" aria-label="Subtitle timeline" class:navigation-disabled={$yomitanPopupVisible} bind:this={container}
+  on:scroll={handleScroll} aria-busy={isSubtitleLoading}>
   {#if isSubtitleLoading}
     <div class="subtitle-loading" role="status" aria-live="polite">
       <span class="subtitle-spinner" aria-hidden="true"></span>
@@ -423,60 +545,31 @@
       {/if}
     </div>
   {:else}
-    <div class="lines">
-      {#each $subtitles as line, i}
-        <div
-          class={getLineClass(i, $activeLineIndex, $positionMs)}
-          data-index={i}
-          data-ts={formatTime(line.start_ms)}
-          role="button"
-          aria-disabled={$yomitanPopupVisible}
-          tabindex="0"
-          on:pointerdown={handleLinePointerDown}
-          on:pointerup={handleLinePointerUp}
-          on:pointercancel={clearLinePointer}
-          on:click={() => handleLineClick(line)}
-          on:keyup={(e) => e.key === 'Enter' && handleLineClick(line)}
-          on:mouseenter={() => handleLineMouseEnter(i)}
-          on:mouseleave={() => handleLineMouseLeave(i)}
-          class:has-native={!!nativeTextByLine[i]}
-        >
-          <div class="line-body">
-            <p class="text">
-              {@html line.text.replace(/\n/g, '<br>')}
-            </p>
-            {#if nativeTextByLine[i]}
-              <p class="native-text" class:native-shown={nativeVisible(i, nativeShown, hoveredNativeIndex)}>
-                {@html nativeTextByLine[i].replace(/\n/g, '<br>')}
-              </p>
-            {/if}
-          </div>
-          {#if nativeTextByLine[i]}
-            <button
-              type="button"
-              class="native-toggle"
-              class:active={nativeShown.has(i)}
-              aria-label="Toggle native-language line"
-              aria-pressed={nativeShown.has(i)}
-              title="Show native-language subtitle"
-              on:pointerdown|stopPropagation
-              on:click|stopPropagation={() => toggleNative(i)}
-              on:keyup|stopPropagation={(e) => e.key === 'Enter' && toggleNative(i)}
-              on:mouseenter={() => (hoveredNativeIndex = i)}
-              on:mouseleave={() => { if (hoveredNativeIndex === i) hoveredNativeIndex = null; }}
-            ><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="16" y2="7" /><line x1="4" y1="12" x2="12" y2="12" /></svg></button>
-          {/if}
-        </div>
-        {@html newLineCharacter}
-      {/each}
-    </div>
+    <div class="lines" bind:this={linesNode} use:subtitleRows={{
+      lines: $subtitles,
+      nativeTextByLine,
+      nativeTrack: $nativeSubtitles,
+      activeIndex: $activeLineIndex,
+      matchIndex,
+      positionMs: $positionMs,
+      navigationDisabled: $yomitanPopupVisible,
+      onLineClick: handleLineClick,
+      onLineEnter: handleLineMouseEnter,
+      onLineLeave: handleLineMouseLeave,
+      onPointerDown: handleLinePointerDown,
+      onPointerUp: handleLinePointerUp,
+      onPointerCancel: clearLinePointer,
+    }} use:restoreReadingPosition></div>
   {/if}
-</div>
+</section>
 
 <style>
   .timeline-container {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
     padding: 0;
   }
 
@@ -497,7 +590,7 @@
     align-items: center;
     justify-content: center;
     min-height: 14rem;
-    height: calc(100% - 4rem);
+    height: 100%;
     color: var(--text-secondary);
     gap: 0.55rem;
     padding: 1rem;
@@ -533,23 +626,22 @@
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
-    position: sticky;
-    top: 0;
-    z-index: 5;
-    padding: 0.55rem 0.75rem;
+    flex: 0 1 auto;
+    max-height: 55%;
+    overflow: auto;
+    padding: 0.55rem 1rem;
     border-bottom: 1px solid var(--border);
-    margin-bottom: 0;
     background: var(--bg-secondary);
-    box-shadow: 0 1px 0 rgba(0, 0, 0, 0.18);
   }
 
   .controls-summary {
     display: flex;
     align-items: center;
-    gap: 0.75rem;
+    gap: 0.4rem;
+    flex-wrap: wrap;
   }
 
-  .controls-toggle {
+  .controls-collapsed .controls-detail {
     display: none;
   }
 
@@ -559,15 +651,6 @@
     gap: 0.75rem;
     min-width: 0;
     flex-wrap: wrap;
-  }
-
-  .auto-scroll-toggle {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    font-size: 0.85rem;
-    color: var(--text-secondary);
-    cursor: pointer;
   }
 
   .track-picker {
@@ -595,33 +678,46 @@
   }
 
   .line-count {
+    margin-right: auto;
     font-size: 0.8rem;
     color: var(--text-dim);
     white-space: nowrap;
   }
 
-  .download-btn {
+  .tool-btn, .follow-toggle {
     display: inline-flex;
     align-items: center;
     gap: 0.3rem;
-    margin-left: auto;
-    padding: 0.3rem 0.55rem;
+    min-height: 32px;
+    padding: 0.3rem 0.6rem;
     font: inherit;
     font-size: 0.8rem;
     border-radius: 6px;
     border: 1px solid var(--border);
-    background: var(--bg-card);
+    background: transparent;
     color: var(--text-secondary);
     cursor: pointer;
     white-space: nowrap;
-    transition: background 0.15s, color 0.15s, border-color 0.15s;
   }
 
-  .download-btn:hover {
+  .tool-btn:hover:enabled, .follow-toggle:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
-    border-color: var(--accent);
   }
+
+  .follow-toggle { gap: 0.45rem; }
+  .follow-toggle.following, .tool-btn[aria-expanded="true"] {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg-secondary));
+  }
+  .follow-toggle input { accent-color: var(--accent); }
+  .find-bar { display: flex; gap: 0.4rem; align-items: center; }
+  .find-bar input { flex: 1; min-width: 0; font-size: 1rem; }
+  .find-bar .tool-btn { min-width: 36px; justify-content: center; font-size: 1rem; }
+  .tool-btn:disabled { opacity: 0.45; }
+  .find-count { font-size: 0.8rem; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+  .find-count:empty { display: none; }
 
   .offset-adjuster {
     display: flex;
@@ -692,62 +788,61 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: 0.5rem;
+    padding: 0.5rem clamp(0.5rem, 2vw, 1.3rem);
   }
 
-  .line {
+  :where(.lines) :global(.line) {
     position: relative;
     display: flex;
     align-items: flex-start;
-    gap: 0.75rem;
-    padding: 0.6rem 0.75rem;
-    border-radius: 6px;
+    gap: 1rem;
+    padding: 0.8rem 0.85rem;
+    border-inline-start: 3px solid transparent;
+    border-radius: 5px;
     width: 100%;
-    transition: all 0.15s;
     background: transparent;
     cursor: pointer;
   }
 
-  .line::before {
+  :where(.lines) :global(.line::before) {
     content: attr(data-ts);
     flex-shrink: 0;
     font-size: 0.75rem;
     font-variant-numeric: tabular-nums;
     color: var(--text-dim);
     min-width: 3.5rem;
-    padding-top: 0.15rem;
+    line-height: 1.8rem;
+    text-align: right;
     user-select: none;
     -webkit-user-select: none;
   }
 
-  .line:hover {
+  :where(.lines) :global(.line:hover) {
     background: var(--bg-hover);
   }
 
-  .timeline-container.navigation-disabled .line {
+  .timeline-container.navigation-disabled :global(.line) {
     cursor: default;
   }
 
-  .line-body {
+  :where(.lines) :global(.line-body) {
     flex: 1;
     min-width: 0;
-    /* #app sets text-align: center globally; subtitles must read left. */
-    text-align: left;
   }
 
   /* Reserve room on the right for the absolute toggle glyph. */
-  .line.has-native .line-body {
+  :where(.lines) :global(.line.has-native .line-body) {
     padding-right: 1.9rem;
   }
 
-  .line .text {
-    font-size: 1.1rem;
-    line-height: 1.5;
+  :where(.lines) :global(.line .text) {
+    font-size: 1.2rem;
+    line-height: 1.6;
     word-break: break-word;
     margin: 0;
   }
 
-  .native-toggle {
+  :where(.lines) :global(.native-toggle) {
     position: absolute;
     top: 0.5rem;
     right: 0.5rem;
@@ -765,18 +860,18 @@
     transition: opacity 0.15s, color 0.15s, border-color 0.15s;
   }
 
-  .line:hover .native-toggle {
+  :where(.lines) :global(.line:hover .native-toggle) {
     opacity: 1;
   }
 
-  .native-toggle:hover,
-  .native-toggle.active {
+  :where(.lines) :global(.native-toggle:hover),
+  :where(.lines) :global(.native-toggle.active) {
     color: var(--accent);
     border-color: var(--accent);
     opacity: 1;
   }
 
-  .native-text {
+  :where(.lines) :global(.native-text) {
     margin: 0.15rem 0 0;
     font-size: 0.95rem;
     line-height: 1.45;
@@ -786,49 +881,31 @@
     display: none;
   }
 
-  .native-text.native-shown {
+  :where(.lines) :global(.native-text.native-shown) {
     display: block;
   }
 
-  .line.active {
-    background: var(--bg-card);
-    border-left: 3px solid var(--accent);
+  :where(.lines) :global(.line.active) {
+    border-inline-start-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 9%, var(--bg-primary));
   }
 
-  .line.active .text {
+  :where(.lines) :global(.line.active .text) {
     color: var(--text-primary);
-    font-weight: 500;
   }
 
-  .line.active::before {
+  :where(.lines) :global(.line.find-match) {
+    box-shadow: inset 0 0 0 1px var(--warning);
+    background: color-mix(in srgb, var(--warning) 9%, var(--bg-primary));
+  }
+
+  :where(.lines) :global(.line.active::before) {
     color: var(--accent);
   }
 
   @media (max-width: 768px) {
-    .controls {
-      align-items: flex-start;
-      gap: 0;
-    }
-
-    .controls-toggle {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      width: 1.6rem;
-      height: 1.6rem;
-      flex-shrink: 0;
-      border-radius: 4px;
-      font-size: 0.8rem;
-      background: transparent;
-      border: 1px solid var(--border);
-      color: var(--text-secondary);
-      padding: 0;
-      cursor: pointer;
-    }
-
-    .controls-collapsed .controls-detail {
-      display: none;
-    }
+    .controls-summary { gap: 0.3rem; }
+    .tool-btn, .follow-toggle { min-height: 36px; padding-inline: 0.5rem; }
 
     .controls-detail {
       width: 100%;
@@ -872,11 +949,11 @@
     }
   }
 
-  .line.past .text {
+  :where(.lines) :global(.line.past .text) {
     color: var(--text-secondary);
   }
 
-  .line.future .text {
+  :where(.lines) :global(.line.future .text) {
     color: var(--text-primary);
   }
 
@@ -888,47 +965,38 @@
 
     .controls {
       padding: 0.45rem 0.55rem;
-      z-index: 5;
-      background: var(--bg-secondary);
     }
 
     .lines {
       padding: 0.2rem;
     }
 
-    .line {
+    :where(.lines) :global(.line) {
       padding: 0.95rem 0.55rem;
       gap: 0.45rem;
       min-height: 56px;
     }
 
-    .line::before {
+    :where(.lines) :global(.line::before) {
       font-size: 0.65rem;
       min-width: 2.6rem;
     }
 
-    .line .text {
+    :where(.lines) :global(.line .text) {
       font-size: 1.18rem;
       line-height: 1.6;
     }
 
-    .line.active .text {
-      font-size: 1.28rem;
-    }
-
-    .native-text {
+    :where(.lines) :global(.native-text) {
       font-size: 1.05rem;
       line-height: 1.5;
     }
 
     /* Bigger tap target on touch devices. */
-    .native-toggle {
+    :where(.lines) :global(.native-toggle) {
       padding: 0.35rem 0.45rem;
       opacity: 0.8;
     }
 
-    .line-count {
-      display: none;
-    }
   }
 </style>

@@ -1,6 +1,6 @@
 [package]
 name = "nagare"
-version = "1.4.2"
+version = "1.5.0"
 edition = "2024"
 
 [dependencies]# Web framework
@@ -41,3 +41,8 @@ sudachi = { git = "https://github.com/WorksApplications/sudachi.rs.git", rev = "
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
+html-escape = "0.2"
+caseless = "0.2"
+web_atoms = "0.3"
+webrtc-vad = "0.4"
+unicode-segmentation = "1"

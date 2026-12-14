@@ -1,3 +1,4 @@
+pub(crate) mod encounters;
 use crate::anki::{
     AnkiBeaconEvent, AnkiBeaconEventKind, AnkiClient, AnkiStatus, NewCardEvent,
     NewCardNotification, note_info_to_event,
@@ -34,6 +35,8 @@ use crate::anki::AnkiMedia;
 
 /// Shared application state passed to handlers.
 pub struct AppState {
+    pub grouping_lock: tokio::sync::Mutex<()>,
+    pub encounter_refresh: tokio::sync::Notify,
     pub companion_events: crate::companion::EventLog,
     pub config: Arc<RwLock<Config>>,
     pub db: Arc<AppDatabase>,
@@ -66,7 +69,7 @@ pub struct AppState {
     pub pending_enrichments: Arc<RwLock<Vec<EnrichmentDialogState>>>,
     /// Broadcast channel for enhancement job results (success/failure).
     pub enhancement_result_tx: broadcast::Sender<EnhancementResult>,
-    pub review_saved_tx: broadcast::Sender<i64>,
+    pub review_saved_tx: broadcast::Sender<(i64, bool)>,
     /// Broadcast channel for remote control results (seek/play/pause).
     pub remote_result_tx: broadcast::Sender<RemoteControlResult>,
     /// Audio tracks for the current media item.
@@ -99,8 +102,15 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/mined", get(get_mined_history))
         .route("/api/review", get(get_review_sessions))
+        .route("/api/review/unconfirmed", get(get_unconfirmed_cards))
+        .route("/api/review/episodes/{history_id}", get(get_episode_cards))
+        .route(
+            "/api/review/notes/{note_id}/subtitles",
+            get(get_review_subtitles),
+        )
         .route("/api/review/{session_id}", get(get_review_session))
         .route("/api/review/notes/{note_id}", put(set_reviewed))
+        .route("/api/review/notes/{note_id}/grouping", get(get_grouping))
         .route("/api/dialog/note/{note_id}", get(get_dialog_by_note_id))
         .route("/api/dialog/card/{card_id}", get(get_dialog_by_card_id))
         .route("/api/enrich", post(enrich_card))
@@ -479,19 +489,7 @@ async fn get_review_session(
 ) -> Json<serde_json::Value> {
     match state.db.review_detail(session_id).await {
         Ok(Some(mut detail)) => {
-            let queue = state.enhancement_queue.read().await;
-            for card in &mut detail.cards {
-                if let Some(job) = queue
-                    .iter()
-                    .find(|j| j.note_id == card.dialog.event.note_id)
-                {
-                    card.status = match job.state {
-                        EnhancementQueueState::Queued => "queued",
-                        EnhancementQueueState::Running => "running",
-                    }
-                    .into();
-                }
-            }
+            apply_review_queue(&state, &mut detail.cards).await;
             Json(serde_json::json!({"ok": true, "review": detail}))
         }
         Ok(None) => Json(serde_json::json!({"ok": false, "error": "Review session not found"})),
@@ -499,9 +497,96 @@ async fn get_review_session(
     }
 }
 
+async fn apply_review_queue(state: &AppState, cards: &mut [crate::review::ReviewCard]) {
+    let queue = state.enhancement_queue.read().await;
+    for card in cards {
+        if let Some(job) = queue
+            .iter()
+            .find(|j| j.note_id == card.dialog.event.note_id)
+        {
+            card.status = match job.state {
+                EnhancementQueueState::Queued => "queued",
+                EnhancementQueueState::Running => "running",
+            }
+            .into();
+        }
+    }
+}
+
+async fn review_card_list(
+    state: &AppState,
+    result: anyhow::Result<Vec<crate::review::ReviewCard>>,
+) -> Json<serde_json::Value> {
+    match result {
+        Ok(mut cards) => {
+            apply_review_queue(state, &mut cards).await;
+            Json(serde_json::json!({"ok": true, "review": {"cards": cards}}))
+        }
+        Err(error) => Json(serde_json::json!({"ok": false, "error": error.to_string()})),
+    }
+}
+
+async fn get_unconfirmed_cards(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    review_card_list(&state, state.db.unconfirmed_cards().await).await
+}
+
+async fn get_episode_cards(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Json<serde_json::Value> {
+    review_card_list(&state, state.db.review_cards_for_episode(id).await).await
+}
+
+async fn get_review_subtitles(
+    State(state): State<Arc<AppState>>,
+    Path(note_id): Path<i64>,
+) -> Result<Json<SubtitleData>, StatusCode> {
+    let captured = state
+        .pending_review_saves
+        .read()
+        .await
+        .get(&note_id)
+        .cloned();
+    let tracks = if let Some(snapshot) = captured {
+        Some((snapshot.track.clone(), snapshot.native_track.clone()))
+    } else {
+        state
+            .db
+            .review_tracks(note_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    };
+    let (mut track, native) = tracks.unzip();
+    if track.as_ref().is_none_or(|t| t.lines.is_empty()) {
+        // Older imported notes can have an empty snapshot even if episode history
+        // has since recovered its subtitles. Only use the note's own history ID.
+        if let Some(history_id) = lookup_dialog_state(&state, DialogLookup::NoteId(note_id))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::NOT_FOUND)?
+            .history_id
+        {
+            track = state
+                .subtitle_history
+                .read()
+                .await
+                .get(&history_id)
+                .cloned();
+        }
+    }
+    let mut data = history_subtitle_data(track);
+    if let Some(track) = native.flatten() {
+        data.native_lines = track.lines;
+        data.native_count = data.native_lines.len();
+    }
+    Ok(Json(data))
+}
+
 #[derive(Deserialize)]
 struct ReviewRequest {
     reviewed: bool,
+    #[serde(default)]
+    watch_encounters: bool,
 }
 
 async fn set_reviewed(
@@ -521,8 +606,32 @@ async fn set_reviewed(
             serde_json::json!({"ok": false, "error": "Wait for enhancement to finish before reviewing."}),
         );
     }
+    if req.watch_encounters && state.config.read().await.anki.grouping.encounters.enabled {
+        let _guard = state.grouping_lock.lock().await;
+        let result = async {
+            let dialog = state
+                .db
+                .review_dialog(note_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Review note no longer exists"))?;
+            let client = state.anki_client.read().await.clone();
+            let id = dialog.event.grouped_into.unwrap_or(note_id);
+            client.add_tags(&[id], "gsm_watch").await
+        }
+        .await;
+        if let Err(e) = result {
+            return Json(serde_json::json!({"ok":false,"error":e.to_string()}));
+        }
+    }
     match state.db.mark_reviewed(note_id, req.reviewed).await {
-        Ok(true) => Json(serde_json::json!({"ok": true})),
+        Ok(true) => {
+            if req.reviewed {
+                remove_pending_enrichment(&state, note_id).await;
+            }
+            state.encounter_refresh.notify_one();
+            let _ = state.review_saved_tx.send((note_id, req.reviewed));
+            Json(serde_json::json!({"ok": true}))
+        }
         Ok(false) => {
             Json(serde_json::json!({"ok": false, "error": "Card not found or still enhancing"}))
         }
@@ -530,12 +639,48 @@ async fn set_reviewed(
     }
 }
 
+async fn refresh_grouping(state: &Arc<AppState>, dialog: &mut EnrichmentDialogState) {
+    if let Ok(Some(r)) = crate::grouping::merge_receipt(&state.db, dialog.event.note_id).await {
+        if !r.complete {
+            dialog.grouping = Some(crate::grouping::Prompt::resume(&r));
+            return;
+        }
+        dialog.event.grouped_into = Some(r.target);
+    }
+    let mut config = state.config.read().await.anki.clone();
+    if config.grouping.enabled {
+        if let Ok(Some(fields)) =
+            crate::word_mining::db::note_fields(state.db.db_path.clone(), dialog.event.note_id)
+                .await
+        {
+            config.grouping.match_field = fields.word;
+            config.fields.sentence = fields.sentence;
+        }
+    }
+    let client = state.anki_client.read().await.clone();
+    dialog.grouping = crate::grouping::prompt(&client, &config, &dialog.event).await;
+}
+
+async fn get_grouping(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Json<Option<crate::grouping::Prompt>> {
+    let Ok(Some(mut dialog)) = lookup_dialog_state(&state, DialogLookup::NoteId(id)).await else {
+        return Json(None);
+    };
+    refresh_grouping(&state, &mut dialog).await;
+    Json(dialog.grouping)
+}
+
 async fn get_dialog_by_note_id(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(note_id): axum::extract::Path<i64>,
 ) -> Json<serde_json::Value> {
     match lookup_dialog_state(&state, DialogLookup::NoteId(note_id)).await {
-        Ok(Some(dialog)) => Json(serde_json::json!({ "ok": true, "dialog": dialog })),
+        Ok(Some(mut dialog)) => {
+            refresh_grouping(&state, &mut dialog).await;
+            Json(serde_json::json!({ "ok": true, "dialog": dialog }))
+        }
         Ok(None) => Json(serde_json::json!({
             "ok": false,
             "error": format!("No pending or mined note found for note {}", note_id),
@@ -549,7 +694,10 @@ async fn get_dialog_by_card_id(
     axum::extract::Path(card_id): axum::extract::Path<i64>,
 ) -> Json<serde_json::Value> {
     match lookup_dialog_state(&state, DialogLookup::CardId(card_id)).await {
-        Ok(Some(dialog)) => Json(serde_json::json!({ "ok": true, "dialog": dialog })),
+        Ok(Some(mut dialog)) => {
+            refresh_grouping(&state, &mut dialog).await;
+            Json(serde_json::json!({ "ok": true, "dialog": dialog }))
+        }
         Ok(None) => Json(serde_json::json!({
             "ok": false,
             "error": format!("No pending or mined note found for card {}", card_id),
@@ -560,6 +708,15 @@ async fn get_dialog_by_card_id(
 
 #[derive(Deserialize, Clone)]
 pub(crate) struct EnrichRequest {
+    #[serde(default)]
+    grouping: Option<crate::grouping::Choice>,
+    #[serde(default)]
+    watch_encounters: bool,
+    /// A successful explicit confirmation also completes post-session review.
+    #[serde(default)]
+    confirm_review: bool,
+    #[serde(skip)]
+    send_defaults: bool,
     note_id: i64,
     sentence: Option<String>,
     /// Optional native-language translation gathered from the native subtitle
@@ -610,6 +767,7 @@ pub(crate) struct EnhancementQueueItem {
 
 #[derive(Clone, Serialize)]
 pub(crate) struct EnhancementResult {
+    pub defaults_applied: bool,
     pub note_id: i64,
     pub success: bool,
     pub message: String,
@@ -647,6 +805,7 @@ pub(crate) struct PendingReviewSave {
     session_id: String,
     title: String,
     track: SubtitleTrack,
+    native_track: Option<SubtitleTrack>,
     candidate: EnrichmentDialogState,
     audio_mapping: (Option<u32>, Option<usize>),
     saved: OnceCell<()>,
@@ -673,6 +832,7 @@ async fn ensure_review_saved(state: &Arc<AppState>, note_id: i64) -> Result<(), 
                         snapshot.session_id.clone(),
                         snapshot.title.clone(),
                         snapshot.track.clone(),
+                        snapshot.native_track.clone(),
                         snapshot.candidate.clone(),
                         snapshot.audio_mapping,
                     )
@@ -684,7 +844,7 @@ async fn ensure_review_saved(state: &Arc<AppState>, note_id: i64) -> Result<(), 
                     elapsed_ms = started.elapsed().as_millis(),
                     "Card snapshot saved"
                 );
-                let _ = state.review_saved_tx.send(note_id);
+                let _ = state.review_saved_tx.send((note_id, false));
                 Ok::<_, String>(())
             })
             .await?;
@@ -1054,6 +1214,10 @@ async fn prepare_enrichment_candidate(
     let config = state.config.read().await.clone();
     let track = active_history.map(|(_, track)| track).or(live_track)?;
     let line = track.lines.get(matched_line_index)?;
+    let client = state.anki_client.read().await.clone();
+    let grouping = crate::grouping::prompt(&client, &config.anki, &event).await;
+    let needs_enhancement =
+        needs_enhancement || grouping.as_ref().is_some_and(|p| !p.candidates.is_empty());
     let skip_confirmation = needs_enhancement
         && event
             .tags
@@ -1069,6 +1233,7 @@ async fn prepare_enrichment_candidate(
 
     Some((
         EnrichmentDialogState {
+            grouping,
             matched_text: Some(line.text.clone()),
             event,
             matched_line_index: Some(matched_line_index),
@@ -1104,9 +1269,6 @@ fn match_candidate_to_context(
         if track.lines.is_empty() {
             return None;
         }
-        // Live cards must match near the reported playback position. A global
-        // episode-wide fallback turns common short sentences from unrelated
-        // cards into false positives.
         return find_matching_line(track, &event.sentence, position_ms, 30_000)
             .map(|line_index| (line_index, Some(history_id.to_string())));
     }
@@ -1165,6 +1327,7 @@ mod anki_intake_tests {
 
     fn event(note_id: i64, sentence: &str) -> NewCardEvent {
         NewCardEvent {
+            grouped_into: None,
             note_id,
             sentence: sentence.to_string(),
             fields: HashMap::new(),
@@ -1191,6 +1354,7 @@ mod anki_intake_tests {
 
     fn pending(note_id: i64, updated_at: chrono::DateTime<Utc>) -> EnrichmentDialogState {
         EnrichmentDialogState {
+            grouping: None,
             event: event(note_id, "対象の文"),
             matched_text: None,
             matched_line_index: Some(0),
@@ -1214,7 +1378,28 @@ mod anki_intake_tests {
     }
 
     #[test]
-    fn live_card_does_not_fall_back_to_a_distant_episode_match() {
+    fn defaults_use_matched_context_and_native_lines_without_confirming_the_note() {
+        let mut card = pending(4321, Utc::now());
+        card.event.sentence = "<b>今日</b>".into();
+        card.matched_text = Some("実は今日は休み".into());
+        card.start_ms = Some(900);
+        card.end_ms = Some(2500);
+        card.generate_avif = Some(false);
+        let native = track(&[
+            (0, 500, "Previous"),
+            (1000, 2000, "Today is a holiday."),
+            (3000, 4000, "Next"),
+        ]);
+        let req = super::default_enrichment(&card, Some(&native)).unwrap();
+        assert_eq!(req.sentence.as_deref(), Some("実は<b>今日</b>は休み"));
+        assert_eq!(req.translation.as_deref(), Some("Today is a holiday."));
+        assert_eq!(req.item_id, card.history_id);
+        assert_eq!(req.note_id, 4321);
+        assert!(req.send_defaults && !req.confirm_review && !req.generate_avif);
+    }
+
+    #[test]
+    fn short_live_card_does_not_fall_back_to_a_distant_episode_match() {
         let subtitles = track(&[(120_000, 122_000, "対象の文")]);
 
         assert!(
@@ -1224,6 +1409,62 @@ mod anki_intake_tests {
                 None,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn full_sentence_matches_the_episode_cue_even_when_playback_is_far_ahead() {
+        let subtitles = crate::subtitle::parse_srt(
+            "379\n00:19:36,800 --> 00:19:39,051\nまさか この映写機が\n使えるなんて！\n\n\
+             500\n00:26:01,000 --> 00:26:03,000\nん？",
+        );
+        for sentence in [
+            "まさか この<b>映写機</b>が使えるなんて！",
+            "まさか この**映写機**が使えるなんて！ &#x20;",
+        ] {
+            // Check both an empty playback window and one with a matching fragment.
+            for position in [1_450_000, 1_562_119] {
+                assert_eq!(
+                    match_candidate_to_context(
+                        &event(1, sentence),
+                        Some((position, "episode", &subtitles)),
+                        None,
+                    ),
+                    Some((0, Some("episode".to_string())))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_full_sentence_needs_a_nearby_occurrence_for_live_mining() {
+        let sentence = "まさか この映写機が使えるなんて！";
+        let subtitles = track(&[(1_000, 2_000, sentence), (15_000, 17_000, sentence)]);
+        let matched_at = |position| {
+            match_candidate_to_context(
+                &event(1, sentence),
+                Some((position, "episode", &subtitles)),
+                None,
+            )
+            .map(|(index, _)| index)
+        };
+        assert_eq!(matched_at(16_000), Some(1));
+        assert_eq!(matched_at(120_000), None);
+    }
+
+    #[test]
+    fn history_prefers_a_full_sentence_over_an_earlier_substring() {
+        let subtitles = track(&[
+            (1_000, 2_000, "ん…"),
+            (1_176_800, 1_179_051, "まさか この映写機が\n使えるなんて！"),
+        ]);
+        assert_eq!(
+            match_candidate_to_context(
+                &event(1, "まさか この<b>映写機</b>が使えるなんて！"),
+                None,
+                Some(("episode", &subtitles)),
+            ),
+            Some((1, Some("episode".to_string())))
         );
     }
 
@@ -1292,6 +1533,8 @@ mod anki_intake_tests {
         let (new_card_tx, mut published) = broadcast::channel(4);
         let (enhancement_tx, mut enhancement_rx) = mpsc::channel(4);
         let state = Arc::new(AppState {
+            grouping_lock: Default::default(),
+            encounter_refresh: Default::default(),
             companion_events: Default::default(),
             kechimochi_sync: Arc::new(crate::kechimochi::SyncService::new(
                 config.clone(),
@@ -1301,7 +1544,10 @@ mod anki_intake_tests {
             db: db.clone(),
             session_manager: manager.clone(),
             servers: manager.servers(),
-            anki_client: Arc::new(RwLock::new(Arc::new(AnkiClient::new("http://127.0.0.1:1")))),
+            anki_client: Arc::new(RwLock::new(Arc::new(AnkiClient::new(
+                "http://127.0.0.1:1",
+                None,
+            )))),
             anki_status: Arc::new(RwLock::new(AnkiStatus::default())),
             anki_event_tx: mpsc::channel(4).0,
             enhancement_queue: Arc::new(RwLock::new(vec![])),
@@ -1402,6 +1648,36 @@ mod anki_intake_tests {
             .unwrap()
             .unwrap();
         assert_eq!(detail.cards[0].status, "skipped");
+        // Send defaults from the processor with no live session or browser submitting an enhancement.
+        state.config.write().await.mining.send_defaults_on_detection = true;
+        tx.send(NewCardNotification {
+            event: event(3, "対象の文"),
+            card_ids: Some(vec![30]),
+            needs_enhancement: true,
+            received_at: Instant::now(),
+            source: "test",
+        })
+        .await
+        .unwrap();
+        let default_job = tokio::time::timeout(Duration::from_secs(2), enhancement_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_job.req.note_id, 3);
+        assert!(default_job.req.send_defaults && !default_job.req.confirm_review);
+        assert!(
+            !state
+                .pending_enrichments
+                .read()
+                .await
+                .iter()
+                .any(|card| card.event.note_id == 3)
+        );
+        let subtitles = get_review_subtitles(State(state.clone()), Path(3))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(subtitles.lines[0].text, "対象の文");
         drop(tx);
         processor.await.unwrap();
         drop(state);
@@ -1478,6 +1754,7 @@ async fn requeue_failed_enrichment(
     candidate: Option<EnrichmentDialogState>,
 ) {
     if let Some(mut candidate) = candidate {
+        refresh_grouping(state, &mut candidate).await;
         candidate.source = EnrichmentSource::Retry;
         queue_pending_enrichment(state, candidate).await;
     }
@@ -1485,13 +1762,29 @@ async fn requeue_failed_enrichment(
 
 async fn enqueue_enhancement_job(
     state: &Arc<AppState>,
-    req: EnrichRequest,
+    mut req: EnrichRequest,
     fallback: Option<EnrichmentDialogState>,
 ) -> Result<(), String> {
     if req.start_ms < 0 || req.end_ms <= req.start_ms {
         return Err("Choose an audio end time after the start time".into());
     }
     let note_id = req.note_id;
+    if let Some(prompt) = fallback.as_ref().and_then(|card| card.grouping.as_ref()) {
+        if let Some(target) = req
+            .grouping
+            .as_ref()
+            .and_then(|choice| choice.target_note_id)
+        {
+            if !prompt.candidates.iter().any(|c| c.note_id == target) {
+                return Err("The selected original is no longer a candidate".into());
+            }
+        } else if req.grouping.is_none() {
+            if prompt.requires_choice() {
+                return Err("Choose an original note or keep this note separate".into());
+            }
+            req.grouping = prompt.default_choice();
+        }
+    }
     info!(
         "[enqueue] note {} — item_id={:?}, start={}ms, end={}ms, avif={}",
         note_id, req.item_id, req.start_ms, req.end_ms, req.generate_avif
@@ -1639,20 +1932,32 @@ async fn enhancement_worker_loop(
         .catch_unwind()
         .await;
 
-        let (tags_to_add, tags_to_remove) = match &result {
-            Ok(Ok(Ok(tags))) => tags.clone(),
-            _ => (Vec::new(), Vec::new()),
+        let (tags_to_add, tags_to_remove, tag_note_id) = match &result {
+            Ok(Ok(Ok((add, remove, dialog)))) => (
+                add.clone(),
+                remove.clone(),
+                dialog.event.grouped_into.unwrap_or(note_id),
+            ),
+            _ => (Vec::new(), Vec::new(), note_id),
         };
 
-        remove_enhancement_queue_item(&state, note_id).await;
-
         let enhancement_result = match result {
-            Ok(Ok(Ok(_))) => {
+            Ok(Ok(Ok((_, _, mut dialog)))) => {
+                if job.req.send_defaults
+                    && !job.fallback.as_ref().is_some_and(|c| c.skip_confirmation)
+                {
+                    dialog.source = EnrichmentSource::DefaultsApplied;
+                    queue_pending_enrichment(&state, dialog.clone()).await;
+                }
                 info!("Successfully enriched note {}", note_id);
                 EnhancementResult {
                     note_id,
                     success: true,
-                    message: format!("Note #{} enhanced successfully", note_id),
+                    defaults_applied: job.req.send_defaults,
+                    message: match dialog.event.grouped_into {
+                        Some(id) => format!("Context saved to note #{id}"),
+                        None => format!("Note #{note_id} enhanced successfully"),
+                    },
                 }
             }
             Ok(Ok(Err(error))) => {
@@ -1662,6 +1967,7 @@ async fn enhancement_worker_loop(
                     note_id,
                     success: false,
                     message: format!("Enhancement failed for note #{}: {}", note_id, error),
+                    defaults_applied: false,
                 }
             }
             Ok(Err(_)) => {
@@ -1675,6 +1981,7 @@ async fn enhancement_worker_loop(
                     note_id,
                     success: false,
                     message: format!("Enhancement timed out for note #{}", note_id),
+                    defaults_applied: false,
                 }
             }
             Err(_) => {
@@ -1684,6 +1991,7 @@ async fn enhancement_worker_loop(
                     note_id,
                     success: false,
                     message: format!("Enhancement panicked for note #{}", note_id),
+                    defaults_applied: false,
                 }
             }
         };
@@ -1699,6 +2007,7 @@ async fn enhancement_worker_loop(
                 )
                 .await;
         }
+        remove_enhancement_queue_item(&state, note_id).await;
         let _ = state.enhancement_result_tx.send(enhancement_result);
         info!(
             note_id,
@@ -1712,20 +2021,24 @@ async fn enhancement_worker_loop(
         if !tags_to_add.is_empty() || !tags_to_remove.is_empty() {
             let client = state.anki_client.read().await.clone();
             if !tags_to_add.is_empty() {
-                if let Err(error) = client.add_tags(&[note_id], &tags_to_add.join(" ")).await {
+                if let Err(error) = client
+                    .add_tags(&[tag_note_id], &tags_to_add.join(" "))
+                    .await
+                {
                     warn!("Failed to add tags to note {}: {}", note_id, error);
                 }
             }
             // Removal wins when a tag is configured in both lists.
             if !tags_to_remove.is_empty() {
                 if let Err(error) = client
-                    .remove_tags(&[note_id], &tags_to_remove.join(" "))
+                    .remove_tags(&[tag_note_id], &tags_to_remove.join(" "))
                     .await
                 {
                     warn!("Failed to remove tags from note {}: {}", note_id, error);
                 }
             }
         }
+        state.encounter_refresh.notify_one();
         info!(
             "[worker-{}] Finished note {}, ready for next job",
             worker_id, note_id
@@ -1739,7 +2052,7 @@ async fn save_mining_history_entry(
     media_ctx: &MediaContext,
     fallback_event: Option<NewCardEvent>,
     fallback_card_ids: Vec<i64>,
-) {
+) -> Result<EnrichmentDialogState, String> {
     let config = state.config.read().await.clone();
     let event = match fallback_event {
         Some(event) => event,
@@ -1752,7 +2065,7 @@ async fn save_mining_history_entry(
                         "Skipping mining history save for note {} because no note snapshot was available",
                         req.note_id
                     );
-                    return;
+                    return Err("Could not save the enhanced note for review".into());
                 }
             }
         }
@@ -1808,21 +2121,20 @@ async fn save_mining_history_entry(
 
     let dialog = entry.dialog_state();
     if let Err(error) = state.db.upsert_mined_note(entry).await {
+        if dialog.event.grouped_into.is_some() {
+            return Err(format!("Could not save grouped mining history: {error}"));
+        }
         warn!(
             "Failed to persist mining history for note {}: {}",
             req.note_id, error
         );
     }
-    if let Err(error) = state
+    state
         .db
-        .update_review_card(req.note_id, "enhanced", Some(dialog), None)
+        .finish_review_enhancement(dialog.clone(), req.confirm_review)
         .await
-    {
-        warn!(
-            "Failed to save enhanced review card {}: {}",
-            req.note_id, error
-        );
-    }
+        .map_err(|e| format!("Anki was updated, but saving the card for review failed: {e}"))?;
+    Ok(dialog)
 }
 
 async fn generate_and_store_screenshot(
@@ -2098,7 +2410,7 @@ async fn perform_enrichment(
     req: &EnrichRequest,
     fallback_event: Option<NewCardEvent>,
     fallback_card_ids: Vec<i64>,
-) -> Result<(Vec<String>, Vec<String>), String> {
+) -> Result<(Vec<String>, Vec<String>, EnrichmentDialogState), String> {
     let note_id = req.note_id;
     let result = async {
         info!(
@@ -2120,6 +2432,7 @@ async fn perform_enrichment(
             .await
             .map_err(|e| e.to_string())?
         {
+            config.anki.grouping.match_field = fields.word;
             config.anki.fields.sentence = fields.sentence;
             config.anki.fields.sentence_audio = fields.audio;
             config.anki.fields.picture = fields.picture;
@@ -2128,6 +2441,65 @@ async fn perform_enrichment(
         }
         let server_opt = get_server(state, media_ctx.server_kind).await;
         let anki_client = state.anki_client.read().await.clone();
+
+        let mut receipt = crate::grouping::merge_receipt(&state.db, note_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut tags_to_add = config.anki.add_tags.clone();
+        if req.watch_encounters && config.anki.grouping.encounters.enabled {
+            tags_to_add.push("gsm_watch".into());
+        }
+        if config.anki.series_tag_enabled {
+            // Prefer the series name reported by the media server; fall back to
+            // the bare title for movies / one-offs that have no series.
+            let series_source = media_ctx.series_name.as_deref().unwrap_or(&media_ctx.title);
+            let series = sanitize_tag_component(series_source);
+            if series.is_empty() {
+                warn!(
+                    "[enhance {}] Series tag enabled but no series/title available",
+                    note_id
+                );
+            } else {
+                let parent = config.anki.series_tag_parent.trim();
+                if parent.is_empty() {
+                    tags_to_add.push(series);
+                } else {
+                    tags_to_add.push(format!("{}::{}", parent, series));
+                }
+            }
+        }
+
+        if let Some(pending) = receipt.as_mut().filter(|r| !r.complete) {
+            let _guard = state.grouping_lock.lock().await;
+            let choice = req
+                .grouping
+                .as_ref()
+                .ok_or_else(|| "Choose how to finish the previous merge".to_owned())?;
+            if let Some(id) = choice.target_note_id {
+                if id != pending.target {
+                    return Err("Finish the previous merge before choosing another original".into());
+                }
+                pending.choice.delete_duplicate = choice.delete_duplicate;
+                pending.save(&state.db).await.map_err(|e| e.to_string())?;
+                let choice = pending.choice.clone();
+                return finish_merge(
+                    state,
+                    &anki_client,
+                    &config.anki,
+                    req,
+                    &media_ctx,
+                    &choice,
+                    receipt,
+                    &tags_to_add,
+                )
+                .await;
+            }
+            pending
+                .keep_duplicate(&state.db, &anki_client, &config.anki)
+                .await
+                .map_err(|e| e.to_string())?;
+            receipt = None;
+        }
 
         let reused_assets = if let Some(source_note_id) = req.reuse_assets_from_note_id {
             info!(
@@ -2342,21 +2714,83 @@ async fn perform_enrichment(
             }
         }
 
-        info!(
-            "[enhance {}] Updating note fields in Anki ({} fields)...",
-            note_id,
-            fields.len()
-        );
         fields.retain(|name, _| !name.is_empty());
-        if let Err(error) = enrichment_stage(
+        let _guard = state.grouping_lock.lock().await;
+        let write_id = receipt.as_ref().map_or(note_id, |r| r.target);
+        if let Some(r) = &receipt {
+            r.check_collection(&anki_client, &config.anki)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let protected = receipt.is_some()
+            || config.anki.grouping.enabled
+            || config.anki.grouping.encounters.enabled
+            || state
+                .db
+                .is_group_target(note_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        let patch = if protected {
+            let current = crate::grouping::fetch(&anki_client, write_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            if (config.anki.grouping.enabled || config.anki.grouping.encounters.enabled)
+                && fields.contains_key(config.anki.grouping.match_field.trim())
+            {
+                return Err(
+                    "The match field must be different from the mapped context fields".into(),
+                );
+            }
+            crate::grouping::edit_context(&current, note_id, &config.anki, &fields)
+                .map_err(|e| e.to_string())?
+        } else {
+            fields.clone()
+        };
+        if req
+            .grouping
+            .as_ref()
+            .is_some_and(|c| c.target_note_id.is_some())
+        {
+            anki_client
+                .deselect_for_merge(write_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        enrichment_stage(
             "note_fields_update",
-            anki_client.update_note_fields(req.note_id, fields.clone(), None, None),
+            anki_client.update_note_fields(write_id, patch.clone(), None, None),
         )
         .await
-        {
-            return Err(format!("Failed to update note: {}", error));
+        .map_err(|e| format!("Failed to update note: {e}"))?;
+        state.reusable_assets.write().await.insert(note_id, assets);
+        if receipt.is_none() {
+            if let Some(choice) = req.grouping.as_ref().filter(|c| c.target_note_id.is_some()) {
+                let saved = crate::grouping::fetch(&anki_client, note_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !patch
+                    .iter()
+                    .all(|(k, v)| saved.fields.get(k).is_some_and(|f| &f.value == v))
+                {
+                    return Err(
+                        "Anki did not retain the new note fields. Close its editor and retry."
+                            .into(),
+                    );
+                }
+                return finish_merge(
+                    state,
+                    &anki_client,
+                    &config.anki,
+                    req,
+                    &media_ctx,
+                    choice,
+                    None,
+                    &tags_to_add,
+                )
+                .await;
+            }
         }
-        info!("[enhance {}] Note fields updated", note_id);
+        drop(_guard);
         let mut saved_event = fallback_event;
         if let Some(event) = saved_event.as_mut() {
             for (name, value) in &fields {
@@ -2373,43 +2807,99 @@ async fn perform_enrichment(
                 event.sentence = sentence.clone();
             }
         }
-        state.reusable_assets.write().await.insert(note_id, assets);
-
-        let mut tags_to_add: Vec<String> = config.anki.add_tags.clone();
-        if config.anki.series_tag_enabled {
-            // Prefer the series name reported by the media server; fall back to
-            // the bare title for movies / one-offs that have no series.
-            let series_source = media_ctx.series_name.as_deref().unwrap_or(&media_ctx.title);
-            let series = sanitize_tag_component(series_source);
-            if series.is_empty() {
-                warn!(
-                    "[enhance {}] Series tag enabled but no series/title available",
-                    note_id
-                );
-            } else {
-                let parent = config.anki.series_tag_parent.trim();
-                if parent.is_empty() {
-                    tags_to_add.push(series);
-                } else {
-                    tags_to_add.push(format!("{}::{}", parent, series));
-                }
-            }
-        }
-
         info!("[enhance {}] Saving mining history entry...", note_id);
         let history_started = Instant::now();
-        save_mining_history_entry(state, req, &media_ctx, saved_event, fallback_card_ids).await;
+        let dialog =
+            save_mining_history_entry(state, req, &media_ctx, saved_event, fallback_card_ids)
+                .await?;
         info!(
             stage = "mining_history_saved",
             elapsed_ms = history_started.elapsed().as_millis(),
             "Mining history save finished"
         );
         info!("[enhance {}] Enhancement complete", note_id);
-        Ok((tags_to_add, config.anki.remove_tags.clone()))
+        Ok((tags_to_add, config.anki.remove_tags.clone(), dialog))
     }
     .await;
 
     result
+}
+
+async fn finish_merge(
+    state: &Arc<AppState>,
+    client: &AnkiClient,
+    config: &crate::config::AnkiConfig,
+    req: &EnrichRequest,
+    media: &MediaContext,
+    choice: &crate::grouping::Choice,
+    receipt: Option<crate::grouping::Receipt>,
+    tags: &[String],
+) -> Result<(Vec<String>, Vec<String>, EnrichmentDialogState), String> {
+    let (mut receipt, cards) = crate::grouping::apply_merge(
+        client,
+        &state.db,
+        config,
+        req.note_id,
+        choice,
+        receipt,
+        tags,
+        &config.remove_tags,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut event = receipt.source.clone();
+    event.grouped_into = Some(receipt.target);
+    let dialog = save_mining_history_entry(state, req, media, Some(event), cards).await?;
+    receipt.finish();
+    receipt.save(&state.db).await.map_err(|e| e.to_string())?;
+    state.encounter_refresh.notify_one();
+    Ok((vec![], vec![], dialog))
+}
+
+fn default_enrichment(
+    card: &EnrichmentDialogState,
+    native: Option<&SubtitleTrack>,
+) -> Option<EnrichRequest> {
+    let (start_ms, end_ms) = (card.start_ms?, card.end_ms?);
+    let translation = native
+        .map(|track| {
+            track
+                .lines
+                .iter()
+                .filter(|line| {
+                    (line.start_ms >= start_ms && line.end_ms <= end_ms)
+                        || (line.start_ms.abs_diff(start_ms) <= 500
+                            && line.end_ms.abs_diff(end_ms) <= 500)
+                })
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_owned()
+        })
+        .filter(|text| !text.is_empty());
+    Some(EnrichRequest {
+        grouping: None,
+        watch_encounters: false,
+        note_id: card.event.note_id,
+        sentence: Some(
+            card.matched_text
+                .as_deref()
+                .map(|cue| crate::subtitle::matched_sentence(cue, &card.event.sentence))
+                .unwrap_or_else(|| card.event.sentence.clone()),
+        ),
+        translation,
+        start_ms,
+        end_ms,
+        generate_avif: card.generate_avif?,
+        matched_line_index: card.matched_line_index,
+        included_line_first: card.included_line_first,
+        included_line_last: card.included_line_last,
+        item_id: card.history_id.clone(),
+        reuse_assets_from_note_id: None,
+        confirm_review: false,
+        send_defaults: true,
+    })
 }
 
 pub async fn run_new_card_processor(
@@ -2461,12 +2951,47 @@ pub async fn run_new_card_processor(
         }
         let needs_card_ids = candidate.card_ids.is_empty();
         let note_id = candidate.event.note_id;
+        let live_id = state
+            .session_rx
+            .borrow()
+            .now_playing
+            .as_ref()
+            .map(|np| np.history_id.clone());
+        let native_track = if candidate.history_id.is_some() && candidate.history_id == live_id {
+            state.native_subtitles.read().await.clone()
+        } else {
+            None
+        };
+        let send_defaults = !candidate
+            .grouping
+            .as_ref()
+            .is_some_and(|p| p.requires_choice())
+            && candidate.source == EnrichmentSource::Pending
+            && state.config.read().await.mining.send_defaults_on_detection;
+        let defaults = if send_defaults {
+            // A replayed notification after restart must not replace a user's edits.
+            match state.db.review_dialog(note_id).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => default_enrichment(&candidate, native_track.as_ref()),
+                Err(error) => {
+                    warn!(note_id, %error, "Could not check saved card; leaving defaults for manual review");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         // Preserve the exact SRT and grouping before enhancement. Changing the
         // playback source/track or returning after a long break starts a session.
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         for line in &track.lines {
             (line.start_ms, line.end_ms, &line.text).hash(&mut hash);
+        }
+        if let Some(native) = &native_track {
+            for line in &native.lines {
+                (line.start_ms, line.end_ms, &line.text).hash(&mut hash);
+            }
         }
         let audio_mapping =
             resolve_audio_mapping(&state, *state.selected_audio_track.read().await).await;
@@ -2496,6 +3021,7 @@ pub async fn run_new_card_processor(
                     session_id: last_session.as_ref().unwrap().1.clone(),
                     title,
                     track,
+                    native_track,
                     candidate: candidate.clone(),
                     audio_mapping,
                     saved: OnceCell::new(),
@@ -2507,7 +3033,18 @@ pub async fn run_new_card_processor(
         // The browser can immediately auto-enhance or skip a published card.
         // Its snapshot is registered above. Only actions which mutate the card
         // wait for persistence; showing it and preparing audio do not.
-        if candidate.source == EnrichmentSource::Pending {
+        if let Some(req) = defaults {
+            if let Err(error) = enqueue_enhancement_job(&state, req, Some(candidate.clone())).await
+            {
+                if ensure_review_saved(&state, note_id).await.is_ok() {
+                    let _ = state
+                        .db
+                        .update_review_card(note_id, "failed", None, Some(error))
+                        .await;
+                }
+                requeue_failed_enrichment(&state, Some(candidate)).await;
+            }
+        } else if candidate.source == EnrichmentSource::Pending {
             queue_pending_enrichment(&state, candidate).await;
         } else {
             let _ = state.new_card_tx.send(candidate);
@@ -2615,6 +3152,12 @@ async fn enrich_card(
             .flatten();
     }
 
+    if let Some(card) = fallback.as_mut() {
+        // Review may have been opened after a settings change or a new duplicate.
+        if req.grouping.is_some() || card.grouping.is_none() {
+            refresh_grouping(&state, card).await;
+        }
+    }
     match enqueue_enhancement_job(&state, req, fallback).await {
         Ok(()) => {
             remove_pending_enrichment(&state, note_id).await;
@@ -2707,10 +3250,16 @@ async fn skip_enrichment(
             return Json(serde_json::json!({"ok": false, "error": error}));
         }
         remove_pending_enrichment(&state, note_id).await;
-        let _ = state
-            .db
-            .update_review_card(note_id, "skipped", None, None)
-            .await;
+        if body.get("defer_review").and_then(|v| v.as_bool()) != Some(true) {
+            if let Err(error) = state
+                .db
+                .update_review_card(note_id, "skipped", None, None)
+                .await
+            {
+                return Json(serde_json::json!({"ok": false, "error": error.to_string()}));
+            }
+        }
+        let _ = state.review_saved_tx.send((note_id, true));
     }
     Json(serde_json::json!({"ok": true}))
 }
@@ -2723,6 +3272,13 @@ async fn get_config(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
 fn public_config_json(config: &Config) -> serde_json::Value {
     let password_configured = config.tadoku.has_credentials();
     let mut value = serde_json::to_value(config).expect("Config is serializable");
+    if let Some(anki) = value["anki"].as_object_mut() {
+        anki.remove("api_key");
+        anki.insert(
+            "api_key_configured".into(),
+            serde_json::json!(config.anki.api_key.is_some()),
+        );
+    }
     if let Some(tadoku) = value
         .get_mut("tadoku")
         .and_then(|value| value.as_object_mut())
@@ -2933,6 +3489,27 @@ async fn update_config(
     State(state): State<Arc<AppState>>,
     Json(mut new_config): Json<Config>,
 ) -> Json<serde_json::Value> {
+    let grouping = &mut new_config.anki.grouping;
+    grouping.match_field = grouping.match_field.trim().to_owned();
+    if grouping.enabled || grouping.encounters.enabled {
+        let fields = &new_config.anki.fields;
+        if grouping.match_field.is_empty()
+            || [&fields.sentence, &fields.picture, &fields.sentence_audio]
+                .into_iter()
+                .any(|s| s.trim().eq_ignore_ascii_case(&grouping.match_field))
+            || [
+                fields.source_name.as_deref(),
+                fields.sentence_translation.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|s| s.trim().eq_ignore_ascii_case(&grouping.match_field))
+        {
+            return Json(
+                serde_json::json!({"ok":false,"error":"Choose a match field distinct from the sentence, audio, picture, source and translation fields."}),
+            );
+        }
+    }
     new_config.tadoku.normalize();
     if let Err(error) = new_config.mining.validate_avif_settings() {
         return Json(serde_json::json!({"ok": false, "error": error.to_string()}));
@@ -2940,26 +3517,33 @@ async fn update_config(
     if let Err(error) = new_config.kechimochi.normalize_and_validate() {
         return Json(serde_json::json!({"ok": false, "error": error.to_string()}));
     }
-    // Detect if server config changed
-    let (server_changed, anki_url_changed) = {
-        let old = state.config.read().await;
-        merge_tadoku_secrets(&old.tadoku, &mut new_config.tadoku);
-        // Only rebuild clients when connection parameters change; the per-server
-        // user and media filters are applied live during polling and need no rebuild.
-        let server_changed = old.server_connection_changed(&new_config);
-        let anki_url_changed = old.anki.url != new_config.anki.url;
-        (server_changed, anki_url_changed)
-    };
+    let mut config = state.config.write().await;
+    merge_tadoku_secrets(&config.tadoku, &mut new_config.tadoku);
+    // An omitted key keeps the credential for the same endpoint. An empty string clears it.
+    if new_config.anki.api_key.is_none() && new_config.anki.url == config.anki.url {
+        new_config.anki.api_key.clone_from(&config.anki.api_key);
+    }
+    new_config.anki.api_key = new_config.anki.api_key.take().filter(|key| !key.is_empty());
+    let server_changed = config.server_connection_changed(&new_config);
+    let anki_connection_changed =
+        config.anki.url != new_config.anki.url || config.anki.api_key != new_config.anki.api_key;
 
     if let Err(e) = state.db.save_config(new_config.clone()).await {
         error!("Failed to save config: {}", e);
         return Json(serde_json::json!({"ok": false, "error": format!("Failed to save: {}", e)}));
     }
 
-    // Update in-memory config
-    {
-        let mut config = state.config.write().await;
-        *config = new_config.clone();
+    if anki_connection_changed {
+        *state.anki_client.write().await = Arc::new(AnkiClient::new(
+            &new_config.anki.url,
+            new_config.anki.api_key.as_deref(),
+        ));
+        info!("AnkiConnect connection settings updated");
+    }
+    *config = new_config.clone();
+    drop(config);
+    if anki_connection_changed {
+        *state.anki_status.write().await = AnkiStatus::default();
     }
 
     // Recreate media server client if server config changed
@@ -2977,21 +3561,11 @@ async fn update_config(
         *servers = new_servers;
     }
 
-    // Recreate AnkiConnect client if URL changed
-    if anki_url_changed {
-        info!("AnkiConnect URL updated to {}", new_config.anki.url);
-        let new_client = Arc::new(AnkiClient::new(&new_config.anki.url));
-        let mut client = state.anki_client.write().await;
-        *client = new_client;
-        drop(client);
-
-        let mut anki_status = state.anki_status.write().await;
-        *anki_status = AnkiStatus::default();
-    }
-
     info!("Configuration updated via web UI");
     state.kechimochi_sync.wake();
-    Json(serde_json::json!({"ok": true}))
+    Json(
+        serde_json::json!({"ok": true, "anki_api_key_configured": new_config.anki.api_key.is_some()}),
+    )
 }
 
 fn merge_tadoku_secrets(old: &TadokuConfig, new: &mut TadokuConfig) {
@@ -3656,8 +4230,8 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
             tokio::select! {
                 biased;
                 review = review_rx.recv() => {
-                    if let Ok(note_id) = review {
-                        if sender.send(Message::Text(serde_json::json!({"type": "review_saved", "note_id": note_id}).to_string().into())).await.is_err() { break; }
+                    if let Ok((note_id, dismiss)) = review {
+                        if sender.send(Message::Text(serde_json::json!({"type": "review_saved", "note_id": note_id, "dismiss": dismiss}).to_string().into())).await.is_err() { break; }
                     }
                 }
                 card_result = card_rx.recv() => {

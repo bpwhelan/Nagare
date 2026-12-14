@@ -341,65 +341,135 @@ fn merge_duplicate_cues(mut lines: Vec<SubtitleLine>) -> Vec<SubtitleLine> {
 
 /// Normalize Japanese text for fuzzy matching: strip whitespace, punctuation, etc.
 pub fn normalize_japanese(text: &str) -> String {
-    text.chars()
-        .filter(|c| {
-            !c.is_whitespace()
-                && !matches!(
-                    c,
-                    '。' | '、'
-                        | '！'
-                        | '？'
-                        | '「'
-                        | '」'
-                        | '『'
-                        | '』'
-                        | '（'
-                        | '）'
-                        | '【'
-                        | '】'
-                        | '・'
-                        | '…'
-                        | '―'
-                        | '.'
-                        | ','
-                        | '!'
-                        | '?'
-                        | '"'
-                        | '\''
-                        | '('
-                        | ')'
-                        | ' '
-                )
-        })
+    html_escape::decode_html_entities(text)
+        .chars()
+        .filter(is_matching_character)
         .collect()
 }
 
-/// Find the best matching subtitle line for a given sentence near a position.
-/// Returns the index of the matched line.
+fn is_matching_character(c: &char) -> bool {
+    !c.is_whitespace()
+        && !matches!(
+            c,
+            '。' | '、'
+                | '！'
+                | '？'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '・'
+                | '…'
+                | '―'
+                | '.'
+                | ','
+                | '!'
+                | '?'
+                | '"'
+                | '\''
+                | '('
+                | ')'
+                | ' '
+        )
+}
+
+/// Extend the Anki sentence to the whole matched cue while keeping its markup.
+pub fn matched_sentence(cue: &str, original: &str) -> String {
+    let plain = html_escape::decode_html_entities(cue);
+    let stripped = strip_tags(original);
+    let original_text = html_escape::decode_html_entities(&stripped);
+    if !original_text.is_empty() {
+        if let Some((before, after)) = plain.split_once(original_text.as_ref()) {
+            return format!(
+                "{}{}{}",
+                html_escape::encode_text(before),
+                original,
+                html_escape::encode_text(after)
+            );
+        }
+    }
+    let needle = normalize_japanese(&stripped);
+    let mut normalized = String::new();
+    let mut positions = Vec::new();
+    for (byte, ch) in plain
+        .char_indices()
+        .filter(|(_, ch)| is_matching_character(ch))
+    {
+        normalized.push(ch);
+        positions.extend(std::iter::repeat_n(
+            (byte, byte + ch.len_utf8()),
+            ch.len_utf8(),
+        ));
+    }
+    if !needle.is_empty() {
+        if let Some(index) = normalized.find(&needle) {
+            let before = &plain[..positions[index].0];
+            let after = &plain[positions[index + needle.len() - 1].1..];
+            // Preserve punctuation already present in Anki for a whole-cue match.
+            if index == 0 && needle.len() == normalized.len() {
+                return original.to_string();
+            }
+            return format!(
+                "{}{}{}",
+                html_escape::encode_text(before),
+                original,
+                html_escape::encode_text(after)
+            );
+        }
+    }
+    html_escape::encode_text(&plain).into_owned()
+}
+
+fn normalized_card_sentence(sentence: &str) -> String {
+    normalize_japanese(&strip_tags(sentence).replace("**", ""))
+}
+
+/// Prefer the nearest full cue. A distinctive, unique full cue can also match
+/// elsewhere in the active track when the user mines away from the playhead.
 pub fn find_matching_line(
     track: &SubtitleTrack,
     sentence: &str,
     position_ms: i64,
     window_ms: i64,
 ) -> Option<usize> {
-    // Strip HTML that Yomitan embeds (e.g. <b>word</b>) before matching
-    let clean = strip_tags(sentence);
-    let normalized_sentence = normalize_japanese(&clean);
+    let normalized_sentence = normalized_card_sentence(sentence);
     if normalized_sentence.is_empty() {
         return None;
     }
 
     let window_start = position_ms - window_ms;
     let window_end = position_ms + window_ms;
+    let nearby = |line: &&SubtitleLine| line.end_ms >= window_start && line.start_ms <= window_end;
+    let full_match = |line: &&SubtitleLine| normalize_japanese(&line.text) == normalized_sentence;
 
-    // Gather candidates within window
-    let mut candidates: Vec<(usize, f64)> = Vec::new();
+    if let Some(line) = track
+        .lines
+        .iter()
+        .filter(nearby)
+        .filter(full_match)
+        .min_by_key(|line| i64::midpoint(line.start_ms, line.end_ms).abs_diff(position_ms))
+    {
+        return Some(line.index);
+    }
 
-    for line in &track.lines {
-        if line.end_ms < window_start || line.start_ms > window_end {
-            continue;
+    // Short phrases can coincide across unrelated cards even if they occur
+    // only once in this episode. Keep those and all partial matches local.
+    const MIN_DISTANT_MATCH_CHARS: usize = 8;
+    if normalized_sentence.chars().count() >= MIN_DISTANT_MATCH_CHARS {
+        let mut matches = track.lines.iter().filter(full_match);
+        if let Some(line) = matches.next()
+            && matches.next().is_none()
+        {
+            return Some(line.index);
         }
+    }
 
+    let mut candidates: Vec<(usize, f64)> = Vec::new();
+    for line in track.lines.iter().filter(nearby) {
         let normalized_line = normalize_japanese(&line.text);
         if normalized_line.is_empty() {
             continue;
@@ -436,8 +506,7 @@ pub fn find_matching_line(
 /// Returns a list of (line_index, score) sorted by score descending.
 /// Used for history-mode matching where no playback position is available.
 pub fn find_all_matching_lines(track: &SubtitleTrack, sentence: &str) -> Vec<(usize, f64)> {
-    let clean = strip_tags(sentence);
-    let normalized_sentence = normalize_japanese(&clean);
+    let normalized_sentence = normalized_card_sentence(sentence);
     if normalized_sentence.is_empty() {
         return Vec::new();
     }
@@ -450,7 +519,9 @@ pub fn find_all_matching_lines(track: &SubtitleTrack, sentence: &str) -> Vec<(us
             continue;
         }
 
-        if normalized_line.contains(&normalized_sentence)
+        if normalized_line == normalized_sentence {
+            candidates.push((line.index, 3.0));
+        } else if normalized_line.contains(&normalized_sentence)
             || normalized_sentence.contains(&normalized_line)
         {
             candidates.push((line.index, 2.0));

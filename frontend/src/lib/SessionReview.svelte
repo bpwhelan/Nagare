@@ -1,12 +1,15 @@
 <script>
+  import GroupChoice from './GroupChoice.svelte';
+  import { defaultGroupChoice } from './enhancementPolicy.js';
   import { onMount, onDestroy, tick } from 'svelte';
-  import { getReviewSession, markCardReviewed, enrichCard, getConfig, previewAudio, previewScreenshot } from './api.js';
+  import { getGrouping, getReviewSession, getReviewSubtitles, markCardReviewed, enrichCard, getConfig, previewAudio, previewScreenshot } from './api.js';
   import { autoApprove, currentView, navigate, reviewRevision, enhancementQueue, pendingCards } from './stores.js';
   import { formatTime, audioMimeType, imageMimeType } from './utils.js';
   import { plainText, contextSentence, validRange, makeReviewDraft } from './review.js';
 
   export let sessionId;
   let review = null, config = {}, loading = true, error = '', notice = '';
+  let groupPrompt = null;
   let selectedId = null, filter = 'all', search = '', contextSearch = '';
   let drafts = {}, draft = null, saving = false, marking = false;
   let submitted = {};
@@ -15,7 +18,9 @@
   let lastRevision = $reviewRevision, lastQueue = '';
 
   $: cards = review?.cards ?? [];
-  $: lines = review?.track?.lines ?? [];
+  let lines = [], contextRequest = 0;
+  $: unconfirmed = sessionId === 'unconfirmed';
+  $: heading = unconfirmed ? 'All unconfirmed cards' : review?.session?.title || review?.cards[0]?.title || 'Episode cards';
   $: selected = cards.find(c => c.dialog.event.note_id === selectedId);
   $: selectedIndex = cards.findIndex(c => c.dialog.event.note_id === selectedId);
   $: reviewedCount = cards.filter(c => c.reviewed_at).length;
@@ -74,24 +79,53 @@
         }
       }
       error = '';
-      if (!selectedId) selectedId = review.cards.find(c => !c.reviewed_at)?.dialog.event.note_id ?? review.cards[0]?.dialog.event.note_id;
+      if (!review.cards.some(c => c.dialog.event.note_id === selectedId)) {
+        await selectCard(review.cards.find(c => !c.reviewed_at)?.dialog.event.note_id ?? review.cards[0]?.dialog.event.note_id ?? null);
+        return;
+      }
       const updatedAt = review.cards.find(c => c.dialog.event.note_id === selectedId)?.dialog.updated_at;
       // Queue/status updates for other cards must not stop a playing preview
       // or reset the context search while the user is reviewing this card.
-      if (!draft || (!draft.dirty && previousUpdatedAt !== updatedAt)) selectCard(selectedId);
+      if (!draft || (!draft.dirty && previousUpdatedAt !== updatedAt)) await selectCard(selectedId);
     } catch (e) { if (id === requestId && !disposed) error = e.message; }
     finally { if (id === requestId && !disposed) loading = false; }
   }
 
-  function selectCard(id) {
-    if (draft && selectedId) drafts[selectedId] = draft;
+  async function selectCard(id) {
+    if (draft && selectedId && selectedId !== id) drafts[selectedId] = draft;
     clearPreviews();
     selectedId = id;
     const card = review?.cards.find(c => c.dialog.event.note_id === id);
-    if (!card) { draft = null; return; }
+    const request = ++contextRequest;
+    draft = null;
+    groupPrompt = null;
+    lines = review?.track?.lines ?? [];
+    if (!card) return;
+    if (config.anki?.grouping?.enabled || config.anki?.grouping?.encounters?.enabled) {
+      try {
+        groupPrompt = null;
+        const prompt = await getGrouping(id);
+        if (disposed || request !== contextRequest) return;
+        groupPrompt = prompt;
+      } catch (e) {
+        if (disposed || request !== contextRequest) return;
+        error = e.message;
+        groupPrompt = card.dialog.grouping;
+      }
+    }
+    if (!lines.length) {
+      try {
+        const snapshot = await getReviewSubtitles(id);
+        if (disposed || request !== contextRequest) return;
+        lines = snapshot.lines;
+      } catch (e) {
+        if (disposed || request !== contextRequest) return;
+        error = 'Could not load subtitle context. ' + e.message;
+      }
+    }
     if (drafts[id]?.dirty) draft = drafts[id];
     else {
-      draft = makeReviewDraft(card, review.track.lines, config.mining);
+      draft = { ...makeReviewDraft(card, lines, config.mining), grouping: defaultGroupChoice(groupPrompt), watch: false };
       const field = config.anki?.fields?.sentence_translation;
       draft.translation = field ? card.dialog.event.fields[field]?.value ?? '' : '';
     }
@@ -138,7 +172,7 @@
     previewing = true; error = '';
     try {
       if (!audioUrl) {
-        const result = await previewAudio(Math.round(draft.start * 1000), Math.round(draft.end * 1000), review.session.history_id, selectedId);
+        const result = await previewAudio(Math.round(draft.start * 1000), Math.round(draft.end * 1000), selected.dialog.history_id, selectedId);
         if (id !== previewId || disposed) return;
         if (result.error || !result.audio_base64) throw new Error(result.error || 'No audio returned');
         audioUrl = mediaUrl(result.audio_base64, audioMimeType(result.format, result.mime_type));
@@ -153,7 +187,7 @@
     const id = ++screenshotId;
     screenshotLoading = true;
     try {
-      const result = await previewScreenshot(Math.round((Number(draft.start) + Number(draft.end)) * 500), review.session.history_id);
+      const result = await previewScreenshot(Math.round((Number(draft.start) + Number(draft.end)) * 500), selected.dialog.history_id);
       if (id !== screenshotId || disposed) return;
       if (result.error || !result.image_base64) throw new Error(result.error || 'No image returned');
       if (screenshotUrl) URL.revokeObjectURL(screenshotUrl);
@@ -167,10 +201,10 @@
     saving = true; error = ''; notice = '';
     try {
       const result = await enrichCard({
-        noteId: id, sentence: payload.sentence,
+        noteId: id, sentence: payload.sentence, grouping: payload.grouping, watchEncounters: payload.watch,
         translation: config.anki?.fields?.sentence_translation ? payload.translation : null,
         startMs: Math.round(payload.start * 1000), endMs: Math.round(payload.end * 1000),
-        generateAvif: payload.generateAvif, itemId: review.session.history_id,
+        generateAvif: payload.generateAvif, itemId: selected.dialog.history_id,
         matchedLineIndex: selected.dialog.matched_line_index,
         includedLineFirst: payload.first, includedLineLast: payload.last,
       });
@@ -184,14 +218,18 @@
     finally { saving = false; }
   }
   async function mark(reviewed = true) {
-    if (!selected || marking || inFlight || (reviewed && draft.dirty)) return;
+    if (!selected || !draft || saving || marking || inFlight || (reviewed && draft.dirty)) return;
     const id = selectedId;
     marking = true; error = '';
     try {
-      const result = await markCardReviewed(id, reviewed);
+      const result = await markCardReviewed(id, reviewed, reviewed && draft.watch);
       if (!result.ok) throw new Error(result.error);
       review = { ...review, cards: review.cards.map(c => c.dialog.event.note_id === id ? { ...c, reviewed_at: reviewed ? new Date().toISOString() : null } : c) };
-      if (reviewed) {
+      if (reviewed) pendingCards.update(items => items.filter(c => c.event.note_id !== id));
+      if (reviewed && unconfirmed) {
+        review = { ...review, cards: review.cards.filter(c => c.dialog.event.note_id !== id) };
+        await selectCard(review.cards[Math.min(selectedIndex, review.cards.length - 1)]?.dialog.event.note_id ?? null);
+      } else if (reviewed) {
         const ordered = [...cards.slice(selectedIndex + 1), ...cards.slice(0, selectedIndex)];
         const next = ordered.find(c => !c.reviewed_at);
         if (next) selectCard(next.dialog.event.note_id);
@@ -214,16 +252,16 @@
 
 <div class="review-page">
   <header class="review-header">
-    <div class="heading"><button class="back" on:click={back}>← History</button><div><p class="eyebrow">SESSION REVIEW</p><h2>{review?.session.title || 'Loading session…'}</h2>
-      {#if review}<p class="subtitle">{new Date(review.session.created_at).toLocaleString()} · {lines.length} subtitle lines · {cards.length} cards</p>{/if}</div></div>
+    <div class="heading"><button class="back" on:click={back}>← History</button><div><p class="eyebrow">SESSION REVIEW</p><h2>{loading && !review ? 'Loading cards…' : heading}</h2>
+      {#if review?.session}<p class="subtitle">{new Date(review.session.created_at).toLocaleString()} · {lines.length} subtitle lines · {cards.length} cards</p>{/if}</div></div>
     <label class="auto"><input type="checkbox" bind:checked={$autoApprove} /><span>Automatically enhance new cards<small>While this browser stays open</small></span></label>
   </header>
   {#if error}<div class="message error" role="alert">{error}<button on:click={() => load(false)}>Refresh</button></div>{/if}
   {#if notice}<div class="message" role="status">{notice}</div>{/if}
   {#if loading && !review}<div class="empty">Loading your cards…</div>
   {:else if review}
-    <div class="progress-row"><span><strong>{reviewedCount}</strong> of {cards.length} reviewed</span><progress max={cards.length || 1} value={reviewedCount}></progress><span>{needsAttention} need enhancement</span></div>
-    {#if review.session.imported}<p class="import-hint">Earlier cards were grouped by title. Their available subtitle history is shown here.</p>{/if}
+    {#if unconfirmed}<div class="progress-row">{cards.length} awaiting confirmation</div>{:else}<div class="progress-row"><span><strong>{reviewedCount}</strong> of {cards.length} reviewed</span><progress max={cards.length || 1} value={reviewedCount}></progress><span>{needsAttention} need enhancement</span></div>{/if}
+    {#if review.session?.imported}<p class="import-hint">Earlier cards were grouped by title. Their available subtitle history is shown here.</p>{/if}
     <div class="workspace">
       <aside class="card-list" aria-label="Session cards">
         <div class="list-tools"><input aria-label="Search session cards" type="search" placeholder="Search cards…" bind:value={search} />
@@ -232,6 +270,7 @@
           {#each filtered as card, index (card.dialog.event.note_id)}
             <button class="card-row" class:selected={selectedId === card.dialog.event.note_id} aria-current={selectedId === card.dialog.event.note_id ? 'true' : undefined} on:click={() => selectCard(card.dialog.event.note_id)}>
               <div class="row-meta"><span>{String(index + 1).padStart(2, '0')} · {formatTime(card.dialog.start_ms)}</span><span class:done={card.reviewed_at}>{card.reviewed_at ? '✓ Reviewed' : statusLabel[card.status]}</span></div>
+              {#if unconfirmed}<small>{card.title}</small>{/if}
               <p lang="ja">{plainText(card.dialog.event.sentence)}</p>
               {#if drafts[card.dialog.event.note_id]?.dirty}<small>Unsaved edits</small>{/if}
             </button>
@@ -245,7 +284,7 @@
             <div class="arrows"><button aria-label="Previous card" on:click={() => step(-1)} disabled={selectedIndex <= 0}>←</button><button aria-label="Next card" on:click={() => step(1)} disabled={selectedIndex >= cards.length - 1}>→</button></div></div>
           <div class="editor-scroll">
             {#if selected.last_error}<p class="card-error">{selected.last_error}</p>{/if}
-            <div class="note-preview"><p class="eyebrow">{selected.dialog.event.model_name} · #{selectedId}</p>{#if word}<h3 lang="ja">{plainText(word)}</h3>{/if}<p class="sentence-preview" lang="ja">{plainText(draft.sentence)}</p></div>
+            <div class="note-preview"><p class="eyebrow">{selected.dialog.event.model_name} · #{selected.dialog.event.grouped_into ?? selectedId}</p>{#if word}<h3 lang="ja">{plainText(word)}</h3>{/if}<p class="sentence-preview" lang="ja">{plainText(draft.sentence)}</p></div>
             <label class="field">Sentence<textarea rows="3" lang="ja" bind:value={draft.sentence} on:input={changed} disabled={inFlight || saving}></textarea><small>Existing Anki markup is preserved when you add context.</small></label>
             {#if config.anki?.fields?.sentence_translation}<label class="field">Translation<textarea rows="2" bind:value={draft.translation} on:input={changed} disabled={inFlight || saving}></textarea></label>{/if}
             <div class="audio-section"><div class="section-title"><h3>Audio clip</h3><span>{rangeValid ? (draft.end - draft.start).toFixed(2) : '0.00'} s</span></div>
@@ -256,16 +295,17 @@
               {#if screenshotUrl}<img class="frame" src={screenshotUrl} alt="Preview from the selected clip" />{/if}
               <label class="check"><input type="checkbox" bind:checked={draft.generateAvif} on:change={changed} disabled={inFlight || saving} /> Generate animated image for video</label>
             </div>
+            <GroupChoice prompt={groupPrompt} bind:choice={draft.grouping} bind:watch={draft.watch} disabled={saving || inFlight} />
             <details class="note-fields"><summary>All saved Anki fields <span>{Object.keys(selected.dialog.event.fields).length}</span></summary><dl>{#each Object.entries(selected.dialog.event.fields).sort((a,b) => a[1].order - b[1].order) as [name, field]}<dt>{name}</dt><dd>{plainText(field.value) || 'Empty'}</dd>{/each}</dl><p class="tags">{selected.dialog.event.tags.join(' · ')}</p></details>
           </div>
           <footer class="editor-actions"><div>{#if draft.dirty}<span class="unsaved">Unsaved changes</span><button class="text-button" on:click={discard} disabled={saving || inFlight}>Discard</button>{:else}<span class="quiet">{selected.reviewed_at ? 'Review complete' : 'Ready to review'}</span>{/if}</div>
-            <div class="action-buttons"><button on:click={save} disabled={!rangeValid || saving || inFlight}>{saving || inFlight ? 'Enhancing…' : 'Save to Anki'}</button>{#if selected.reviewed_at}<button on:click={() => mark(false)} disabled={marking || inFlight}>Mark unreviewed</button>{:else}<button class="primary" on:click={() => mark()} disabled={draft.dirty || marking || inFlight || saving}>Reviewed & next ✓</button>{/if}</div></footer>
+            <div class="action-buttons"><button on:click={save} disabled={!rangeValid || saving || inFlight || (groupPrompt?.candidates.length && !draft.grouping)}>{saving || inFlight ? 'Enhancing…' : 'Save to Anki'}</button>{#if selected.reviewed_at}<button on:click={() => mark(false)} disabled={marking || inFlight}>Mark unreviewed</button>{:else}<button class="primary" on:click={() => mark()} disabled={draft.dirty || draft.grouping?.target_note_id || marking || inFlight || saving}>Reviewed & next ✓</button>{/if}</div></footer>
         </section>
         <aside class="context-panel" aria-label="Subtitle context"><div class="context-header"><p class="eyebrow">SUBTITLE CONTEXT</p><h3>A little more of the story</h3><p>Add surrounding lines to expand the sentence and audio together.</p><input type="search" aria-label="Search subtitle context" placeholder="Find a line in this SRT…" bind:value={contextSearch} /></div>
           <div class="context-actions"><button disabled={draft.first == null || draft.first <= 0 || inFlight || saving} on:click={() => include(draft.first - 1, draft.last)}>+ Previous</button><button disabled={draft.last == null || draft.last >= lines.length - 1 || inFlight || saving} on:click={() => include(draft.first, draft.last + 1)}>+ Next</button><button disabled={inFlight || saving || selected.dialog.matched_line_index == null} on:click={() => include(selected.dialog.matched_line_index, selected.dialog.matched_line_index)}>Reset</button></div>
           <div class="context-scroll">{#each context as line (line.index)}<button class="context-line" class:included={draft.first != null && line.index >= draft.first && line.index <= draft.last} disabled={inFlight || saving} on:click={() => selectLine(line.index)}><span class="line-time">{formatTime(line.start_ms)}<span>{draft.first != null && line.index >= draft.first && line.index <= draft.last ? '✓ Included' : '+ Add context'}</span></span><p lang="ja">{line.text}</p></button>{:else}<p class="empty">{lines.length ? 'No matching subtitle lines.' : 'No subtitle snapshot is available. You can still edit the sentence and audio times.'}</p>{/each}</div>
         </aside>
-      {:else}<div class="empty">No cards in this session yet.</div>{/if}
+      {:else}<div class="empty">{cards.length ? 'Loading card…' : unconfirmed ? 'All caught up. No cards are waiting for confirmation.' : 'No cards for this episode yet.'}</div>{/if}
     </div>
   {/if}
 </div>

@@ -19,11 +19,15 @@ pub enum EnrichmentSource {
     /// A previous enhancement attempt failed. Keep the card available for a
     /// deliberate retry, but do not let frontend auto-approval resubmit it.
     Retry,
+    /// The server has applied the defaults. A browser may open a follow-up edit.
+    DefaultsApplied,
     MiningHistory,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrichmentDialogState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouping: Option<crate::grouping::Prompt>,
     pub event: NewCardEvent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_text: Option<String>,
@@ -73,6 +77,7 @@ pub struct MiningHistoryEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MiningHistorySummary {
+    pub grouped_into: Option<i64>,
     pub note_id: i64,
     pub card_ids: Vec<i64>,
     pub title: String,
@@ -140,6 +145,7 @@ enum TadokuBatchPolicy {
 impl MiningHistoryEntry {
     pub fn dialog_state(&self) -> EnrichmentDialogState {
         EnrichmentDialogState {
+            grouping: None,
             event: self.event.clone(),
             matched_text: None,
             matched_line_index: self.matched_line_index,
@@ -842,7 +848,7 @@ fn initialize_tadoku_candidate_cutoff(conn: &mut Connection) -> anyhow::Result<(
 /// Add `column` to `table` if it is not already present. SQLite's
 /// `CREATE TABLE IF NOT EXISTS` never alters an existing table, so new columns
 /// need an explicit, idempotent migration.
-fn add_column_if_missing(
+pub(crate) fn add_column_if_missing(
     conn: &Connection,
     table: &str,
     column: &str,
@@ -1057,6 +1063,11 @@ fn prepare_tadoku_batches_with_policy_sync(
         .context("Failed to start Tadoku export transaction")?;
 
     refresh_pending_tadoku_batches(&tx, language_code)?;
+    let inactive_series = if policy == TadokuBatchPolicy::Automatic {
+        automatic_tadoku_inactive_series(&tx, Utc::now())?
+    } else {
+        HashSet::new()
+    };
 
     if policy != TadokuBatchPolicy::Manual {
         prepare_longform_tadoku_checkpoints(
@@ -1089,7 +1100,6 @@ fn prepare_tadoku_batches_with_policy_sync(
     if policy != TadokuBatchPolicy::Manual {
         // Both scheduled modes use incremental checkpoints for long books,
         // even when the book has reached the completed-media threshold.
-        let now = Utc::now();
         candidates.retain(|candidate| {
             if candidate.server_kind == MediaServerKind::Audiobookshelf.as_str()
                 && candidate.duration_ms > LONGFORM_TADOKU_THRESHOLD_MS
@@ -1097,7 +1107,7 @@ fn prepare_tadoku_batches_with_policy_sync(
                 return false;
             }
             // Daily sync continues to include all completed episodes since
-            // the candidate cutoff. Only automatic sync requires recency.
+            // the candidate cutoff. Automatic sync waits for the whole show.
             if policy == TadokuBatchPolicy::Daily {
                 return true;
             }
@@ -1110,7 +1120,7 @@ fn prepare_tadoku_batches_with_policy_sync(
             ) {
                 return false;
             }
-            automatic_tadoku_completed_media_is_recent(&candidate.candidate.watched_at, now)
+            inactive_series.contains(&candidate.candidate.series_name)
         });
     }
     let mut groups: BTreeMap<(String, Option<String>), Vec<TadokuCandidateRow>> = BTreeMap::new();
@@ -1252,6 +1262,7 @@ fn prepare_tadoku_batches_with_policy_sync(
                     &batch.batch_id,
                     target_language,
                     policy,
+                    &inactive_series,
                 )?
             {
                 eligible_batches.push(batch);
@@ -1269,15 +1280,22 @@ fn tadoku_batch_is_scheduled_eligible(
     batch_id: &str,
     target_language: &str,
     policy: TadokuBatchPolicy,
+    inactive_series: &HashSet<String>,
 ) -> anyhow::Result<bool> {
     if target_language.is_empty() {
         return Ok(false);
     }
-    let is_longform_checkpoint: bool = conn.query_row(
-        "SELECT is_longform_checkpoint FROM tadoku_export_batches WHERE batch_id = ?1",
+    let (is_longform_checkpoint, series_name): (bool, String) = conn.query_row(
+        "SELECT is_longform_checkpoint, series_name FROM tadoku_export_batches WHERE batch_id = ?1",
         [batch_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    if policy == TadokuBatchPolicy::Automatic
+        && !is_longform_checkpoint
+        && !inactive_series.contains(&series_name)
+    {
+        return Ok(false);
+    }
 
     let mut stmt = conn.prepare(
         "
@@ -1317,14 +1335,16 @@ fn tadoku_batch_is_scheduled_eligible(
             } else if is_longform_checkpoint {
                 automatic_tadoku_longform_session_is_eligible(&last_seen, position_ms, now)
             } else {
-                automatic_tadoku_completed_media_is_recent(&last_seen, now)
+                // Recency and inactivity belong to the show's latest activity,
+                // so early episodes in a long viewing session stay together.
+                true
             }
         },
     ))
 }
 
 /// Prepare incremental batches for AudioBookShelf media over two hours with
-/// at least 30 minutes of uncredited progress. Automatic sync requires 30–60
+/// at least 30 minutes of uncredited progress. Automatic sync requires 5–60
 /// minutes of inactivity; daily sync snapshots progress at its scheduled hour.
 fn prepare_longform_tadoku_checkpoints(
     conn: &Connection,
@@ -2087,9 +2107,10 @@ fn tadoku_audio_matches_target(
         return false;
     }
 
-    if audio_languages.iter().any(|language| {
-        crate::session::SessionManager::language_matches_target(Some(language), target_language)
-    }) {
+    if audio_languages
+        .iter()
+        .any(|language| crate::language::language_matches_target(Some(language), target_language))
+    {
         return true;
     }
 
@@ -2105,10 +2126,7 @@ fn tadoku_audio_matches_target(
                 if components.peek().is_none() {
                     break;
                 }
-                if crate::session::SessionManager::language_matches_target(
-                    Some(component),
-                    target_language,
-                ) {
+                if crate::language::language_matches(Some(component), target_language) {
                     return true;
                 }
             }
@@ -2116,12 +2134,47 @@ fn tadoku_audio_matches_target(
         })
 }
 
-fn automatic_tadoku_completed_media_is_recent(watched_at: &str, now: DateTime<Utc>) -> bool {
-    let Ok(last_activity) = parse_timestamp(watched_at) else {
-        warn!("Ignoring Tadoku history with invalid last-playback timestamp");
-        return false;
-    };
-    last_activity >= now - chrono::Duration::hours(1)
+/// Include incomplete and already-exported watches when determining whether a
+/// show is still being watched. Filtering to completed candidates would miss
+/// the next episode and split a continuous viewing session across logs.
+fn automatic_tadoku_inactive_series(
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> anyhow::Result<HashSet<String>> {
+    let mut stmt = conn.prepare(
+        "
+        SELECT COALESCE(NULLIF(mh.series_name, ''), teo.title, mh.title), mh.last_seen
+        FROM media_watch_history mh
+        LEFT JOIN tadoku_episode_overrides teo ON teo.history_id = mh.history_id
+        WHERE mh.last_position_ms > 0
+        ",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut latest_activity = HashMap::<String, DateTime<Utc>>::new();
+    for row in rows {
+        let (series_name, watched_at) = row?;
+        let Ok(last_activity) = parse_timestamp(&watched_at) else {
+            warn!("Ignoring Tadoku history with invalid last-playback timestamp");
+            continue;
+        };
+        latest_activity
+            .entry(series_name)
+            .and_modify(|latest| *latest = (*latest).max(last_activity))
+            .or_insert(last_activity);
+    }
+    Ok(latest_activity
+        .into_iter()
+        .filter(|(_, last_activity)| automatic_tadoku_activity_is_eligible(*last_activity, now))
+        .map(|(series_name, _)| series_name)
+        .collect())
+}
+
+fn automatic_tadoku_activity_is_eligible(last_activity: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    let inactivity_cutoff = now - chrono::Duration::minutes(5);
+    let recency_cutoff = now - chrono::Duration::hours(1);
+    (recency_cutoff..=inactivity_cutoff).contains(&last_activity)
 }
 
 fn automatic_tadoku_longform_session_is_eligible(
@@ -2137,9 +2190,7 @@ fn automatic_tadoku_longform_session_is_eligible(
         warn!("Ignoring Tadoku history with invalid last-playback timestamp");
         return false;
     };
-    let inactivity_cutoff = now - chrono::Duration::minutes(30);
-    let recency_cutoff = now - chrono::Duration::hours(1);
-    (recency_cutoff..=inactivity_cutoff).contains(&last_activity)
+    automatic_tadoku_activity_is_eligible(last_activity, now)
 }
 
 fn tadoku_duration_seconds(total_duration_ms: i128) -> i32 {
@@ -2468,7 +2519,7 @@ fn upsert_mined_note_sync(db_path: &Path, entry: MiningHistoryEntry) -> anyhow::
 
     for card_id in &entry.card_ids {
         tx.execute(
-            "INSERT INTO mined_note_cards (card_id, note_id) VALUES (?1, ?2)",
+            "INSERT INTO mined_note_cards (card_id, note_id) VALUES (?1, ?2) ON CONFLICT(card_id) DO UPDATE SET note_id = excluded.note_id",
             params![card_id, entry.note_id],
         )
         .with_context(|| format!("Failed to map card {} to note {}", card_id, entry.note_id))?;
@@ -2502,6 +2553,7 @@ fn list_mined_notes_sync(db_path: &Path) -> anyhow::Result<Vec<MiningHistorySumm
         let server_kind_raw: String = row.get(5)?;
         let updated_at_raw: String = row.get(6)?;
         Ok(MiningHistorySummary {
+            grouped_into: event.grouped_into,
             note_id: row.get(0)?,
             card_ids: parse_card_ids(row.get(1)?)?,
             title: row.get(2)?,
@@ -2550,7 +2602,8 @@ fn get_mined_note_by_note_id_sync(
             created_at,
             updated_at
         FROM mined_notes
-        WHERE note_id = ?1
+        WHERE note_id = ?1 OR note_id IN (SELECT source FROM anki_merges WHERE target = ?1)
+        ORDER BY (note_id = ?1) DESC, updated_at DESC LIMIT 1
         ",
     )?;
 
@@ -3360,7 +3413,28 @@ mod tests {
     }
 
     #[test]
-    fn automatic_tadoku_syncs_recent_completed_anime_regardless_of_duration() {
+    fn automatic_tadoku_inactivity_window_starts_at_five_minutes() {
+        let now = Utc::now();
+        assert!(!super::automatic_tadoku_activity_is_eligible(
+            now - Duration::minutes(4),
+            now
+        ));
+        assert!(super::automatic_tadoku_activity_is_eligible(
+            now - Duration::minutes(5),
+            now
+        ));
+        assert!(super::automatic_tadoku_activity_is_eligible(
+            now - Duration::minutes(60),
+            now
+        ));
+        assert!(!super::automatic_tadoku_activity_is_eligible(
+            now - Duration::minutes(61),
+            now
+        ));
+    }
+
+    #[test]
+    fn automatic_tadoku_syncs_recent_completed_anime_after_inactivity() {
         let path = std::env::temp_dir().join(format!(
             "nagare-tadoku-automatic-recency-test-{}.sqlite",
             uuid::Uuid::new_v4()
@@ -3374,8 +3448,9 @@ mod tests {
         drop(conn);
 
         let mut episode = history_entry("recent", "Frieren", 29 * 60 * 1_000);
+        episode.audio_languages = vec!["und".into()];
         episode.duration_ms = Some(29 * 60 * 1_000);
-        episode.last_seen = Utc::now();
+        episode.last_seen = Utc::now() - Duration::minutes(31);
         let history_id = episode.history_id.clone();
         let mut history = HashMap::from([(history_id.clone(), episode)]);
         save_session_history_sync(&path, &history, None).unwrap();
@@ -3418,6 +3493,101 @@ mod tests {
         .unwrap();
         assert!(stale.is_empty());
 
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn automatic_tadoku_waits_for_the_show_and_groups_a_long_viewing_session() {
+        let path = std::env::temp_dir().join(format!(
+            "nagare-tadoku-viewing-session-test-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let conn = open_connection(&path).unwrap();
+        conn.execute(
+            "UPDATE app_metadata SET value = ?1 WHERE key = 'tadoku_candidate_cutoff'",
+            [(Utc::now() - Duration::days(1)).to_rfc3339()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut episode = history_entry("1", "Frieren", 25 * 60 * 1_000);
+        episode.title = "Frieren S01E01".into();
+        episode.duration_ms = Some(29 * 60 * 1_000);
+        let mut history = HashMap::from([(episode.history_id.clone(), episode)]);
+        let check = || {
+            prepare_tadoku_batches_with_policy_sync(
+                &path,
+                "2026-11-09",
+                "jpn",
+                None,
+                TadokuBatchPolicy::Automatic,
+                Some("jpn"),
+            )
+            .unwrap()
+        };
+
+        // Crossing the completion threshold while still playing is not the
+        // end of a viewing session, nor is the gap before the next episode.
+        save_session_history_sync(&path, &history, None).unwrap();
+        assert!(check().is_empty());
+
+        for (number, age_minutes) in [(1, 115), (2, 86), (3, 57), (4, 0)] {
+            let mut episode = history_entry(&number.to_string(), "Frieren", 29 * 60 * 1_000);
+            episode.title = format!("Frieren S01E{number:02}");
+            episode.duration_ms = Some(29 * 60 * 1_000);
+            episode.last_seen = Utc::now() - Duration::minutes(age_minutes);
+            if number == 4 {
+                episode.last_position_ms = 5 * 60 * 1_000;
+            }
+            history.insert(episode.history_id.clone(), episode);
+        }
+        save_session_history_sync(&path, &history, None).unwrap();
+        // Even an incomplete next episode holds back all completed episodes.
+        assert!(check().is_empty());
+        let conn = open_connection(&path).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM tadoku_export_batches", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            0
+        );
+        drop(conn);
+
+        let final_episode = history.get_mut("plex|4").unwrap();
+        final_episode.last_position_ms = 29 * 60 * 1_000;
+        final_episode.last_seen = Utc::now() - Duration::minutes(6);
+        // Another show playing must not delay this show's finished session.
+        history.insert(
+            "plex|other".into(),
+            history_entry("other", "Other Show", 10_000),
+        );
+        save_session_history_sync(&path, &history, None).unwrap();
+        let batches = check();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].description, "Frieren S01E01-04");
+        assert_eq!(batches[0].duration_seconds, 4 * 29 * 60);
+        assert_eq!(check()[0].batch_id, batches[0].batch_id);
+
+        // A pending retry must also wait if playback of the show resumes.
+        let mut next_episode = history_entry("5", "Frieren", 5 * 60 * 1_000);
+        next_episode.duration_ms = Some(29 * 60 * 1_000);
+        history.insert(next_episode.history_id.clone(), next_episode);
+        save_session_history_sync(&path, &history, None).unwrap();
+        assert!(check().is_empty());
+
+        history.get_mut("plex|5").unwrap().last_seen = Utc::now() - Duration::minutes(6);
+        save_session_history_sync(&path, &history, None).unwrap();
+        assert_eq!(check()[0].batch_id, batches[0].batch_id);
+
+        let conn = open_connection(&path).unwrap();
+        conn.execute(
+            "UPDATE tadoku_export_batches SET status = 'completed' WHERE batch_id = ?1",
+            [&batches[0].batch_id],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(check().is_empty());
         std::fs::remove_file(path).unwrap();
     }
 

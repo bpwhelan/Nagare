@@ -154,7 +154,7 @@ impl NowPlaying {
     pub fn has_audio_language(&self, lang: &str) -> bool {
         self.media_streams.iter().any(|s| {
             s.stream_type == StreamType::Audio
-                && s.language.as_deref().map(|l| l == lang).unwrap_or(false)
+                && crate::language::language_matches_target(s.language.as_deref(), lang)
         })
     }
 
@@ -163,7 +163,7 @@ impl NowPlaying {
             .iter()
             .filter(|s| {
                 s.stream_type == StreamType::Subtitle
-                    && s.language.as_deref().map(|l| l == lang).unwrap_or(false)
+                    && crate::language::language_matches(s.language.as_deref(), lang)
             })
             .collect()
     }

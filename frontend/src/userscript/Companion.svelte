@@ -7,9 +7,10 @@
   import AutoEnhance from '../lib/AutoEnhance.svelte';
   import AudioTrackModal from '../lib/AudioTrackModal.svelte';
   import ToastContainer from '../lib/ToastContainer.svelte';
-  import { connected, nowPlayingTitle, positionMs, durationMs, pendingCards, autoApprove, pauseOnEnhance,
+  import NagareIcon from '../lib/NagareIcon.svelte';
+  import { connected, nowPlayingTitle, positionMs, durationMs, pendingCards, autoApprove, pauseOnEnhance, showCardConfirmation,
     alwaysReuseMiningAssets, showNativeSubtitles, showDownloadButton, ankiStatus, ankiNotice,
-    enhancementFlash, enhancementQueue, requestTimelineRecenter, showToast } from '../lib/stores.js';
+    enhancementFlash, enhancementQueue, showToast } from '../lib/stores.js';
   import { formatTimeFull } from '../lib/utils.js';
   import { needsConfirmation } from '../lib/enhancementPolicy.js';
   import { startYomitanObserver, stopYomitanObserver } from '../lib/yomitan.js';
@@ -30,6 +31,7 @@
   let disconnect = () => {};
   let pageVisible = document.visibilityState !== 'hidden';
   let panel;
+  let timeline;
   let previousFocus;
 
   $: needsAttention = $pendingCards.filter(c => needsConfirmation(c, $autoApprove)).length;
@@ -44,7 +46,7 @@
   async function reveal() {
     visible = true;
     await tick();
-    requestTimelineRecenter();
+    timeline?.refreshFollow();
   }
 
   export function openSettings() {
@@ -106,6 +108,7 @@
 
   function reviewPending() {
     autoApprove.set(false);
+    showCardConfirmation.set(true);
     showSettings = false;
   }
 
@@ -127,14 +130,14 @@
 {#if settings.showLauncher || !configured}
   <button class="launcher" class:left={settings.side === 'left'} on:click={toggle}
     title={`Nagare · ${settings.hotkey}`} aria-label="Toggle Nagare sidebar" aria-expanded={visible}>
-    <span>流</span>{#if needsAttention}<b>{needsAttention}</b>{/if}
+    <span class="launcher-mark" aria-hidden="true"><NagareIcon /></span>{#if needsAttention}<b>{needsAttention}</b>{/if}
   </button>
 {/if}
 
 <section class="panel" class:left={settings.side === 'left'} class:hidden={!visible}
   style:width={`${settings.width}px`} bind:this={panel} tabindex="-1" aria-label="Nagare Companion">
   <header class="header">
-    <div class="brand"><span class="mark">流</span><strong>Nagare</strong><span class="status" class:online={$connected} title={$connected ? 'Connected' : 'Disconnected'}>●</span></div>
+    <div class="brand"><span class="mark" aria-hidden="true"><NagareIcon /></span><strong>Nagare</strong><span class="status" class:online={$connected} title={$connected ? 'Connected' : 'Disconnected'}>●</span></div>
     <div class="header-actions">
       <a href={settings.serverUrl} target="_blank" rel="noopener noreferrer" title="Open Nagare" aria-label="Open Nagare">↗</a>
       <button on:click={openSettings} aria-label="Companion settings" title="Settings">⚙</button>
@@ -163,6 +166,7 @@
       <label>Fallback refresh interval (ms)<input type="number" min="500" max="10000" step="250" bind:value={form.pollIntervalMs} required /></label>
       <label class="check"><input type="checkbox" bind:checked={form.showLauncher} />Show floating launcher</label>
       <label class="check"><input type="checkbox" bind:checked={form.openOnCard} />Show card review over video when sidebar is hidden</label>
+      <label class="check"><input type="checkbox" bind:checked={$showCardConfirmation} />Show card confirmation while mining</label>
       <p class="hint">Card review is centered over the current video. Disable this to review cards only while the sidebar is open.</p>
       <div class="section-title"><h2>Mining preferences</h2><span>Changes below apply immediately</span></div>
       <label class="check"><input type="checkbox" bind:checked={$autoApprove} />Automatically confirm enhancements</label>
@@ -191,14 +195,14 @@
       {#if $enhancementFlash}<span class="success" role="status">✓ Enhanced</span>{:else if $ankiNotice}<span class="success" role="status">✓ Card received</span>{/if}
     </div>
     {#if $enhancementQueue.length}<div class="notice processing" role="status">{#each $enhancementQueue as item (item.note_id)}<div>{item.message}</div>{/each}</div>{/if}
-    <div class="timeline"><SubtitleTimeline /></div>
-    <footer class="footer"><span>{settings.hotkey} to toggle</span><button on:click={requestTimelineRecenter}>Jump to current line</button></footer>
+    <div class="timeline"><SubtitleTimeline bind:this={timeline} {visible} /></div>
+    <footer class="footer"><span>{settings.hotkey} to toggle</span><button on:click={() => timeline?.followPlayback()}>Jump to current line</button></footer>
   {/if}
   <div class="dialogs">
     {#if visible && !showSettings}<AudioTrackModal />{/if}
   </div>
 </section>
-<div class="video-dialogs" use:videoAnchor={reviewEnabled && !$autoApprove && needsAttention > 0}>
+<div class="video-dialogs" use:videoAnchor={reviewEnabled && $showCardConfirmation && needsAttention > 0}>
   <EnrichDialog enabled={reviewEnabled} />
 </div>
 <AutoEnhance enabled={!settingsOnly && pageVisible && $connected} />

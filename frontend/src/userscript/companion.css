@@ -17,16 +17,16 @@ button.primary { background: var(--accent); color: #171124; border-color: var(--
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; flex-shrink: 0; }
 a { color: var(--accent); }
-.launcher { pointer-events: auto; position: fixed; right: 18px; bottom: 24px; border-radius: 14px; padding: 8px 15px; box-shadow: 0 4px 24px #0009; z-index: 2; }
+.launcher { pointer-events: auto; position: fixed; right: 18px; bottom: 24px; display: inline-flex; align-items: center; justify-content: center; border-radius: 14px; padding: 8px; box-shadow: 0 4px 24px #0009; z-index: 2; }
 .launcher.left { right: auto; left: 18px; }
-.launcher span { color: var(--accent); font-size: 24px; }
+.launcher .launcher-mark { display: block; width: 32px; height: 32px; }
 .launcher b { position: absolute; top: -6px; right: -6px; border-radius: 20px; background: var(--accent); color: #171124; padding: 1px 6px; }
 .panel { pointer-events: auto; position: fixed; inset: 0 0 0 auto; max-width: 100vw; height: 100dvh; display: flex; flex-direction: column; background: var(--bg-primary); border-left: 1px solid var(--border); box-shadow: -8px 0 36px #0006; z-index: 3; isolation: isolate; }
 .panel.left { inset: 0 auto 0 0; border-left: 0; border-right: 1px solid var(--border); }
 .panel.hidden { display: none; }
 .header { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--bg-secondary); }
 .brand, .header-actions { display: flex; align-items: center; gap: 9px; }
-.mark { font-size: 24px; color: var(--accent); }
+.mark { display: inline-flex; width: 26px; height: 26px; flex-shrink: 0; }
 .brand strong { font-size: 16px; letter-spacing: .3px; }
 .status { color: var(--text-dim); font-size: 10px; }.status.online { color: var(--success); }
 .header-actions button, .header-actions a { background: transparent; border: 0; padding: 4px 8px; text-decoration: none; font-size: 20px; line-height: 1.3; color: var(--text-secondary); }
@@ -36,7 +36,7 @@ a { color: var(--accent); }
 .mining-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 14px; border-block: 1px solid var(--border); background: var(--bg-secondary); font-size: 12px; }.mining-bar button { font-size: 12px; padding: 4px 7px; }
 .check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .timeline { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
-.timeline .controls { padding: 8px 10px; }.timeline .controls-summary { gap: 8px; flex-wrap: wrap; }.timeline .controls-toggle { display: flex; align-items: center; justify-content: center; width: 25px; height: 25px; border: 1px solid var(--border); padding: 0; }
+.timeline .controls { padding: 8px 10px; }.timeline .controls-summary { gap: 4px; }
 .timeline .controls-collapsed .controls-detail { display: none; }.timeline .controls-detail { flex-direction: column; align-items: stretch; gap: 8px; }.timeline .track-picker, .timeline .audio-track-picker, .timeline .offset-adjuster { flex-direction: column; align-items: stretch; width: 100%; gap: 3px; }
 .timeline .track-picker select, .timeline .audio-track-picker select { min-width: 0; width: 100%; font-size: 12px; }.timeline .offset-buttons button { flex: 1; }.timeline .line-count { font-size: 11px; }.timeline .line { gap: 8px; padding: 10px 8px; }.timeline .line .text { font-size: 18px; line-height: 1.65; }.timeline .line::before { font-size: 11px; min-width: 35px; padding-top: 5px; }.timeline .native-text { font-size: 14px; }.timeline .line-body { min-width: 0; }
 .footer { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 9px 12px; color: var(--text-dim); border-top: 1px solid var(--border); font-size: 11px; }.footer button { padding: 3px 6px; font-size: 11px; }

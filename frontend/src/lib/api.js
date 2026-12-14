@@ -58,6 +58,9 @@ export async function enrichCard({
   includedLineFirst = null,
   includedLineLast = null,
   reuseAssetsFromNoteId = null,
+  confirmReview = false,
+  grouping = null,
+  watchEncounters = false,
 }) {
   const body = {
     note_id: noteId,
@@ -65,6 +68,9 @@ export async function enrichCard({
     start_ms: startMs,
     end_ms: endMs,
     generate_avif: generateAvif,
+    confirm_review: confirmReview,
+    grouping,
+    watch_encounters: watchEncounters,
   };
   if (translation != null) body.translation = translation;
   if (matchedLineIndex != null) body.matched_line_index = matchedLineIndex;
@@ -78,10 +84,10 @@ export async function enrichCard({
   });
 }
 
-export async function skipEnrichment(noteId) {
+export async function skipEnrichment(noteId, deferReview = false) {
   return api('/api/enrich/skip', {
     method: 'POST',
-    body: JSON.stringify({ note_id: noteId }),
+    body: JSON.stringify({ note_id: noteId, defer_review: deferReview }),
   });
 }
 
@@ -94,9 +100,13 @@ export async function getMinedHistory() {
 }
 
 export const getReviewSessions = () => api('/api/review');
-export const getReviewSession = (id) => api(`/api/review/${encodeURIComponent(id)}`);
-export const markCardReviewed = (noteId, reviewed) => api(`/api/review/notes/${noteId}`, {
-  method: 'PUT', body: JSON.stringify({ reviewed }),
+export const getReviewSession = (id) => id.startsWith('episode:')
+  ? api(`/api/review/episodes/${encodeURIComponent(id.slice(8))}`)
+  : api(`/api/review/${encodeURIComponent(id)}`);
+export const getReviewSubtitles = (noteId) => api(`/api/review/notes/${noteId}/subtitles`);
+export const getGrouping = noteId => api(`/api/review/notes/${noteId}/grouping`);
+export const markCardReviewed = (noteId, reviewed, watchEncounters = false) => api(`/api/review/notes/${noteId}`, {
+  method: 'PUT', body: JSON.stringify({ reviewed, watch_encounters: watchEncounters }),
 });
 
 export async function getDialogByNoteId(noteId) {

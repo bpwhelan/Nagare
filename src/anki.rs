@@ -12,6 +12,7 @@ use crate::session::SessionState;
 
 pub struct AnkiClient {
     url: String,
+    api_key: Option<String>,
     http: Client,
 }
 
@@ -54,6 +55,9 @@ pub struct NoteField {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewCardEvent {
+    /// The surviving Anki note when this local review context was merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_into: Option<i64>,
     pub note_id: i64,
     pub sentence: String,
     pub fields: HashMap<String, NoteField>,
@@ -202,9 +206,10 @@ fn card_id_from_value(value: &Value) -> Option<i64> {
 }
 
 impl AnkiClient {
-    pub fn new(url: &str) -> Self {
+    pub fn new(url: &str, api_key: Option<&str>) -> Self {
         Self {
             url: url.trim_end_matches('/').to_string(),
+            api_key: api_key.filter(|key| !key.is_empty()).map(str::to_owned),
             http: Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(30))
@@ -235,6 +240,15 @@ impl AnkiClient {
         let mut backoff_ms: u64 = 500;
         const MAX_BACKOFF_MS: u64 = 5_000;
 
+        let mut body = json!({
+            "action": action,
+            "version": 6,
+            "params": params,
+        });
+        if let Some(key) = &self.api_key {
+            body["key"] = json!(key);
+        }
+
         let mut last_err = anyhow::anyhow!("no attempts");
         for attempt in 0..=max_retries {
             let started = Instant::now();
@@ -244,12 +258,6 @@ impl AnkiClient {
                 attempt = attempt + 1,
                 "AnkiConnect request started"
             );
-            let body = json!({
-                "action": action,
-                "version": 6,
-                "params": params,
-            });
-
             match self.http.post(&self.url).json(&body).send().await {
                 Ok(resp) => match resp.json::<Value>().await {
                     Ok(result) => {
@@ -344,13 +352,7 @@ impl AnkiClient {
                             .as_object()
                             .map(|obj| {
                                 obj.iter()
-                                    .map(|(k, v)| {
-                                        let field = NoteField {
-                                            value: v["value"].as_str().unwrap_or("").to_string(),
-                                            order: v["order"].as_i64().unwrap_or(0) as i32,
-                                        };
-                                        (k.clone(), field)
-                                    })
+                                    .map(|(k, v)| (k.clone(), note_field_from_value(v.clone())))
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -367,6 +369,18 @@ impl AnkiClient {
             .unwrap_or_default();
 
         Ok(notes)
+    }
+
+    /// An open Browser editor can save its stale copy over an AnkiConnect write.
+    pub(crate) async fn deselect_for_merge(&self, id: i64) -> anyhow::Result<()> {
+        let selected = self.invoke("guiSelectedNotes", json!({})).await?;
+        if selected
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|v| v.as_i64() == Some(id)))
+        {
+            self.invoke("guiBrowse", json!({"query":"nid:1"})).await?;
+        }
+        Ok(())
     }
 
     pub async fn update_note_fields(
@@ -468,6 +482,7 @@ pub fn note_info_to_event(note: NoteInfo, sentence_field: &str) -> NewCardEvent 
         .unwrap_or_default();
 
     NewCardEvent {
+        grouped_into: None,
         note_id: note.note_id,
         sentence,
         fields: note.fields,
@@ -1118,17 +1133,23 @@ mod tag_action_tests {
             .unwrap();
         });
 
-        let client = AnkiClient::new(&format!("http://{address}"));
-        client
-            .remove_tags(&[12], "temporary pending")
-            .await
-            .unwrap();
-        let request = rx.recv().await.unwrap();
-        assert_eq!(request["action"], "removeTags");
-        assert_eq!(
-            request["params"],
-            json!({"notes": [12], "tags": "temporary pending"})
-        );
+        for key in [None, Some(""), Some("test-key")] {
+            let client = AnkiClient::new(&format!("http://{address}"), key);
+            client
+                .remove_tags(&[12], "temporary pending")
+                .await
+                .unwrap();
+            let request = rx.recv().await.unwrap();
+            assert_eq!(request["action"], "removeTags");
+            assert_eq!(
+                request["params"],
+                json!({"notes": [12], "tags": "temporary pending"})
+            );
+            assert_eq!(
+                request.get("key"),
+                key.filter(|k| !k.is_empty()).map(|k| json!(k)).as_ref()
+            );
+        }
         server.abort();
     }
 }
@@ -1183,9 +1204,10 @@ mod notification_latency_tests {
             active_session_id: Some("test".into()),
         });
         let poller = tokio::spawn(run_anki_poller(
-            Arc::new(RwLock::new(Arc::new(AnkiClient::new(&format!(
-                "http://{addr}"
-            ))))),
+            Arc::new(RwLock::new(Arc::new(AnkiClient::new(
+                &format!("http://{addr}"),
+                None,
+            )))),
             Arc::new(RwLock::new(config)),
             Arc::new(RwLock::new(AnkiStatus::default())),
             card_tx,

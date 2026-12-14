@@ -39,7 +39,6 @@ export const subtitleSelectionMode = writable(/** @type {'auto'|'manual'} */ ('a
 export const subtitleOffsetMs = writable(0);
 export const subtitleLoading = writable(false);
 export const activeLineIndex = writable(/** @type {number|null} */ (null));
-export const timelineRecenterRequest = writable(0);
 export const pendingCards = writable(/** @type {NewCardWithMatch[]} */ ([]));
 export const connected = writable(false);
 export const ankiStatus = writable(/** @type {AnkiStatus} */ ({
@@ -62,6 +61,7 @@ export const audioStartOffset = writable(100);
 export const audioEndOffset = writable(500);
 export const defaultGenerateAvif = writable(true);
 export const autoApprove = localStorageStore('opt_autoApprove', false);
+export const showCardConfirmation = localStorageStore('opt_showCardConfirmation', true);
 export const alwaysReuseMiningAssets = localStorageStore('opt_alwaysReuseMiningAssets', false);
 
 // History
@@ -382,10 +382,6 @@ export function forceResync() {
   _lastServerObservation = null;
   _seekLockUntil = 0;
   _playLockUntil = 0;
-}
-
-export function requestTimelineRecenter() {
-  timelineRecenterRequest.update(value => value + 1);
 }
 
 setInterval(() => {

@@ -143,7 +143,7 @@
     display: flex;
     align-items: center;
     gap: 0.25rem;
-    padding: 0 0.5rem;
+    flex-wrap: wrap;
   }
 
   .remote-btn {
@@ -188,6 +188,7 @@
     width: 2.4rem;
     font-size: 1rem;
     color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-card));
   }
 
   .hover-pause {
@@ -206,7 +207,6 @@
     font-size: 0.75rem;
     color: #d86c4a;
     margin-left: 0.5rem;
-    white-space: nowrap;
   }
 
   .hover-pause input {

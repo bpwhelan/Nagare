@@ -2,12 +2,10 @@
   import { onMount, onDestroy } from 'svelte';
   import { fade } from 'svelte/transition';
   import { connectWebSocket, disconnect, resyncFromBackground } from './lib/websocket.js';
-  import { getConfig, getDialogByCardId, getDialogByNoteId, getHistorySubtitles, getState } from './lib/api.js';
+  import { getConfig, getDialogByCardId, getDialogByNoteId, getState } from './lib/api.js';
   import {
-    activeHistoryItemId,
     ankiStatus,
     ankiNotice,
-    applySubtitlePayload,
     applyMiningConfig,
     connected,
     currentView,
@@ -15,11 +13,9 @@
     durationMs,
     enhancementFlash,
     enhancementQueue,
-    isPlaying,
     nowPlayingTitle,
     pendingCards,
     positionMs,
-    requestTimelineRecenter,
     route,
     sessionState,
     showErrorToast,
@@ -31,20 +27,23 @@
   import SessionSelector from './lib/SessionSelector.svelte';
   import SubtitleTimeline from './lib/SubtitleTimeline.svelte';
   import EnrichDialog from './lib/EnrichDialog.svelte';
-  import ConfigPage from './lib/ConfigPage.svelte';
-  import HistoryPage from './lib/HistoryPage.svelte';
-  import WordMining from './lib/WordMining.svelte';
-  import SessionReview from './lib/SessionReview.svelte';
   import AutoEnhance from './lib/AutoEnhance.svelte';
   import ToastContainer from './lib/ToastContainer.svelte';
   import MediaRemote from './lib/MediaRemote.svelte';
   import AudioTrackModal from './lib/AudioTrackModal.svelte';
+  import NagareIcon from './lib/NagareIcon.svelte';
 
   let lastRouteKey = null;
   let routeRequestId = 0;
   let foregroundRecoveryId = 0;
   let lastForegroundRecoveryAt = 0;
   let foregroundRecoveryTimers = [];
+  const loadView = {
+    history: () => import('./lib/HistoryPage.svelte'),
+    config: () => import('./lib/ConfigPage.svelte'),
+    review: () => import('./lib/SessionReview.svelte'),
+    word_mining: () => import('./lib/WordMining.svelte'),
+  };
 
   function showView(view) {
     if (location.pathname !== '/') {
@@ -52,40 +51,13 @@
       syncRouteFromLocation();
     }
     currentView.set(view);
-    if ($isPlaying) {
-      clearMobileChromeTimer();
-      mobileChrome = false;
-    }
+    mobileChrome = false;
   }
 
   const FOREGROUND_RECOVERY_DEBOUNCE_MS = 500;
   const FOREGROUND_RECOVERY_DELAYS_MS = [0, 700, 2000];
 
-  // Mobile: auto-hide on playback, with a manual toggle available at all times.
-  let mobileChrome = true;
-  let mobileChromeTimer = null;
-
-  $: syncMobileChrome($isPlaying);
-
-  function clearMobileChromeTimer() {
-    clearTimeout(mobileChromeTimer);
-    mobileChromeTimer = null;
-  }
-
-  function syncMobileChrome(playing) {
-    clearMobileChromeTimer();
-    if (playing) {
-      mobileChromeTimer = setTimeout(() => { mobileChrome = false; }, 1500);
-    } else {
-      mobileChrome = true;
-    }
-  }
-
-  function toggleMobileChrome() {
-    // Explicitly opened navigation stays open until dismissed or a page is chosen.
-    clearMobileChromeTimer();
-    mobileChrome = !mobileChrome;
-  }
+  let mobileChrome = false;
 
   function clearForegroundRecoveryTimers() {
     for (const timer of foregroundRecoveryTimers) {
@@ -101,10 +73,6 @@
 
       sessionState.set(state);
       syncPositionFromSessionState(state);
-
-      if ($currentView === 'timeline' && !$activeHistoryItemId) {
-        requestTimelineRecenter();
-      }
     } catch (e) {
       console.warn('Failed to refresh playback position after foregrounding:', e);
     }
@@ -150,7 +118,6 @@
     window.removeEventListener('pageshow', handlePageVisible);
     window.removeEventListener('focus', handlePageVisible);
     clearForegroundRecoveryTimers();
-    clearMobileChromeTimer();
     disconnect();
     stopYomitanObserver();
   });
@@ -177,17 +144,7 @@
         return;
       }
 
-      const dialog = result.dialog;
-      if (dialog.history_id) {
-        const subData = await getHistorySubtitles(dialog.history_id);
-        if (requestId !== routeRequestId) return;
-        applySubtitlePayload(subData);
-        activeHistoryItemId.set(dialog.history_id);
-      } else {
-        activeHistoryItemId.set(null);
-      }
-
-      dialogCard.set(dialog);
+      dialogCard.set(result.dialog);
       currentView.set('timeline');
     } catch (e) {
       if (requestId !== routeRequestId) return;
@@ -225,13 +182,13 @@
 
 <svelte:window on:popstate={syncRouteFromLocation} />
 
-<div class="app" class:mobile-playing={$isPlaying && !mobileChrome} class:review-open={['review', 'word_mining'].includes($currentView)}>
+<div class="app" class:review-open={['review', 'word_mining'].includes($currentView)}>
   <!-- Top bar -->
   <header class="topbar">
     <!-- Desktop: full topbar always. Mobile-playing: compact. Mobile-paused: compact. -->
     <div class="topbar-left">
-      <h1 class="logo">⛏ Nagare</h1>
-      <div class="connection" class:online={$connected}>
+      <h1 class="logo"><span class="logo-mark" aria-hidden="true"><NagareIcon /></span> Nagare</h1>
+      <div class="connection" class:online={$connected} role="img" aria-label={$connected ? 'Connected' : 'Disconnected'} title={$connected ? 'Connected' : 'Disconnected'}>
         {$connected ? '●' : '○'}
       </div>
       {#if $ankiNotice}
@@ -246,7 +203,7 @@
       {#if $pendingCards.length > 0}
         <span class="badge">{$pendingCards.length}</span>
       {/if}
-      <nav class="desktop-nav">
+      <nav class="desktop-nav" aria-label="Main navigation">
         <button
           class:active={$currentView === 'timeline'}
           on:click={() => showView('timeline')}
@@ -263,7 +220,7 @@
           class:active={$currentView === 'config'}
           on:click={() => showView('config')}
         >
-          ⚙
+          Settings
         </button>
       </nav>
     </div>
@@ -273,7 +230,7 @@
       aria-expanded={mobileChrome}
       aria-controls="mobile-navigation"
       aria-label={mobileChrome ? 'Hide navigation' : 'Show navigation'}
-      on:click={toggleMobileChrome}
+      on:click={() => mobileChrome = !mobileChrome}
     >
       {mobileChrome ? 'Close' : '☰ Menu'}
     </button>
@@ -319,7 +276,7 @@
     </div>
   </div>
 
-  <!-- Mobile navigation: shown on pause or opened with the menu button. -->
+  <!-- Mobile navigation opens on demand to keep the reading area steady. -->
   <div id="mobile-navigation" class="mobile-chrome-overlay" class:visible={mobileChrome} inert={!mobileChrome}>
     <nav class="mobile-chrome-nav" aria-label="Main navigation">
       <button
@@ -353,14 +310,20 @@
   <main class="content">
     {#if $currentView === 'timeline'}
       <SubtitleTimeline />
-    {:else if $currentView === 'history'}
-      <HistoryPage />
-    {:else if $currentView === 'review' && $route.name === 'review'}
-      {#key $route.sessionId}<SessionReview sessionId={$route.sessionId} />{/key}
-    {:else if $currentView === 'word_mining' && $route.name === 'word_mining'}
-      {#key $route.historyId}<WordMining historyId={$route.historyId} />{/key}
-    {:else if $currentView === 'config'}
-      <ConfigPage />
+    {:else if loadView[$currentView]}
+      {#await loadView[$currentView]()}
+        <p class="page-status" role="status">Loading…</p>
+      {:then page}
+        {#if $currentView === 'review' && $route.name === 'review'}
+          {#key $route.sessionId}<svelte:component this={page.default} sessionId={$route.sessionId} />{/key}
+        {:else if $currentView === 'word_mining' && $route.name === 'word_mining'}
+          {#key $route.historyId}<svelte:component this={page.default} historyId={$route.historyId} />{/key}
+        {:else if $currentView === 'history' || $currentView === 'config'}
+          <svelte:component this={page.default} />
+        {/if}
+      {:catch}
+        <p class="page-status" role="alert">Couldn’t load this view. <button on:click={() => location.reload()}>Reload</button></p>
+      {/await}
     {/if}
   </main>
 
@@ -394,20 +357,18 @@
   .review-open .mobile-menu-toggle { display:none; }
   .review-open .content { padding:0; overflow:auto; }
   .card-received { font-size:11px; color:#80d9c0; white-space:nowrap; }
-  /* ══════════════════════════════════════
-     Desktop layout (unchanged)
-     ══════════════════════════════════════ */
   .app {
     display: flex;
     flex-direction: column;
-    height: 100vh;
+    height: 100%;
+    min-height: 0;
   }
 
   .topbar {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 0.5rem 1rem;
+    padding: 0.85rem 1.15rem;
     background: var(--bg-secondary);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
@@ -431,10 +392,22 @@
   }
 
   .logo {
-    font-size: 1.1rem;
-    font-weight: 700;
-    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: 1.2rem;
+    font-weight: 650;
+    letter-spacing: -0.035em;
     white-space: nowrap;
+  }
+
+  .logo-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.85rem;
+    height: 1.85rem;
+    flex-shrink: 0;
   }
 
   .connection {
@@ -473,12 +446,12 @@
 
   .desktop-nav button.active {
     color: var(--accent);
-    border-bottom: 2px solid var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
   }
 
   .badge {
     background: var(--accent);
-    color: white;
+    color: var(--on-accent);
     font-size: 0.7rem;
     font-weight: 700;
     padding: 0.15rem 0.4rem;
@@ -570,7 +543,7 @@
     display: flex;
     align-items: center;
     gap: 0.5rem;
-    padding: 0.4rem 1rem;
+    padding: 0.55rem 1rem;
     font-size: 0.85rem;
   }
 
@@ -590,7 +563,7 @@
   }
 
   .np-progress {
-    height: 3px;
+    height: 2px;
     background: var(--bg-primary);
   }
 
@@ -607,6 +580,7 @@
     flex-direction: column;
     min-height: 0;
   }
+  .page-status { padding: 1rem; color: var(--text-secondary); }
 
   /* Hidden on desktop */
   .mobile-menu-toggle,
@@ -635,13 +609,17 @@
     .topbar-left {
       gap: 0.4rem;
       min-width: 0;
-      overflow: hidden;
       flex: 1;
     }
 
     .logo {
       font-size: 0.9rem;
       flex-shrink: 0;
+    }
+
+    .logo-mark {
+      width: 1.45rem;
+      height: 1.45rem;
     }
 
     /* Hide desktop nav + now-playing bar on mobile */
@@ -696,27 +674,14 @@
       flex-shrink: 0;
     }
 
-    /* ── Mobile chrome overlay: slides down when opened ── */
+    /* Mobile navigation occupies space only while open. */
     .mobile-chrome-overlay {
-      display: block;
-      position: absolute;
-      top: 0;
-      left: 0;
-      right: 0;
-      z-index: 50;
       background: var(--bg-secondary);
       border-bottom: 1px solid var(--border);
-      transform: translateY(-100%);
-      transition: transform 0.25s ease-out, opacity 0.25s ease-out;
-      opacity: 0;
-      pointer-events: none;
     }
 
     .mobile-chrome-overlay.visible {
-      transform: translateY(0);
-      opacity: 1;
-      pointer-events: auto;
-      position: relative;
+      display: block;
     }
 
     .mobile-chrome-nav {
@@ -752,15 +717,10 @@
       border-top: 1px solid var(--border);
     }
 
-    /* ── Bottom bar: always fixed at bottom on mobile ── */
     .mobile-bottom-bar {
       display: flex;
       flex-direction: column;
-      position: fixed;
-      bottom: 0;
-      left: 0;
-      right: 0;
-      z-index: 100;
+      flex-shrink: 0;
       background: var(--bg-secondary);
       border-top: 1px solid var(--border);
       padding-bottom: env(safe-area-inset-bottom, 0);
@@ -772,17 +732,6 @@
 
     .mobile-progress {
       height: 3px;
-    }
-
-    /* Content needs bottom padding to not be hidden behind bottom bar */
-    .content {
-      padding-bottom: 56px;
-    }
-
-    /* Playing mode: hide session selector, hide topbar-np border separation */
-    .mobile-playing .topbar-np {
-      border-top: none;
-      padding-top: 0;
     }
 
     .warning-banner {

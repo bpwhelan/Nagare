@@ -96,7 +96,7 @@ pub fn start(state: &Arc<AppState>) {
                 event = cards.recv() => event.map(|card| json!({"type": "new_card", "new_card": card})),
                 event = results.recv() => event.map(|result| json!({"type": "enhancement_result", "enhancement_result": result})),
                 event = remote.recv() => event.map(|result| json!({"type": "remote_result", "remote_result": result})),
-                event = review.recv() => event.map(|note_id| json!({"type": "review_saved", "note_id": note_id})),
+                event = review.recv() => event.map(|(note_id, dismiss)| json!({"type": "review_saved", "note_id": note_id, "dismiss": dismiss})),
             };
             match event {
                 Ok(event) => state.companion_events.push(event).await,

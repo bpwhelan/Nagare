@@ -3,7 +3,9 @@ mod api;
 mod companion;
 mod config;
 mod database_admin;
+mod grouping;
 mod kechimochi;
+mod language;
 mod media;
 mod media_server;
 mod mining;
@@ -190,7 +192,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Create AnkiConnect client
-    let anki_client = Arc::new(AnkiClient::new(&config.anki.url));
+    let anki_client = Arc::new(AnkiClient::new(
+        &config.anki.url,
+        config.anki.api_key.as_deref(),
+    ));
     let config = Arc::new(RwLock::new(config));
     let anki_status = Arc::new(RwLock::new(AnkiStatus::default()));
 
@@ -261,6 +266,8 @@ async fn main() -> anyhow::Result<()> {
         enhancement_result_tx,
         review_saved_tx: broadcast::channel(128).0,
         remote_result_tx,
+        grouping_lock: Default::default(),
+        encounter_refresh: Default::default(),
         companion_events: Default::default(),
         audio_tracks,
         selected_audio_track,
@@ -270,6 +277,7 @@ async fn main() -> anyhow::Result<()> {
     // Start background tasks
     tokio::spawn(kechimochi_sync.run_scheduler());
     companion::start(&app_state);
+    tokio::spawn(api::encounters::run(app_state.clone()));
     tokio::spawn(api::run_episode_audio_preparation(app_state.clone()));
     let sm = session_manager.clone();
     tokio::spawn(async move {
@@ -320,8 +328,13 @@ async fn main() -> anyhow::Result<()> {
     let app = if let Ok(frontend_dir) = std::env::var("FRONTEND_DIR") {
         info!("Serving frontend from disk at {}", frontend_dir);
         let index_path = PathBuf::from(&frontend_dir).join("index.html");
+        let index = ServeFile::new(&index_path);
         axum::Router::new()
             .merge(api_router)
+            .route_service("/review/{session_id}", index.clone())
+            .route_service("/mine/note/{note_id}", index.clone())
+            .route_service("/mine/card/{card_id}", index.clone())
+            .route_service("/history/{history_id}/mine", index)
             .fallback_service(
                 ServeDir::new(frontend_dir)
                     .append_index_html_on_directories(true)

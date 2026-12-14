@@ -14,7 +14,7 @@
     syncTadokuCandidates,
     declineTadokuCandidates,
   } from './api.js';
-  import { alwaysReuseMiningAssets, applyMiningConfig, autoApprove, pauseOnEnhance, showNativeSubtitles, showDownloadButton, showErrorToast, showToast } from './stores.js';
+  import { alwaysReuseMiningAssets, applyMiningConfig, autoApprove, pauseOnEnhance, showCardConfirmation, showNativeSubtitles, showDownloadButton, showErrorToast, showToast } from './stores.js';
 
   const AUTO_APPROVE_STORAGE_KEY = 'opt_autoApprove';
   const AUTO_SAVE_DELAY_MS = 700;
@@ -26,6 +26,7 @@
   let saveLoopPromise = null;
   let queuedConfig = null;
   let lastSavedConfig = null;
+  let ankiKeyDraft = '';
   let testingTadoku = false;
   let refreshingTadoku = false;
   let clearingTadoku = false;
@@ -264,9 +265,11 @@
   function createConfigPayload(source) {
     const payload = {
       ...source,
+      anki: { ...source.anki },
       mining: { ...source.mining },
       tadoku: { ...source.tadoku },
     };
+    delete payload.anki.api_key_configured;
     delete payload.mining.auto_approve;
     delete payload.tadoku.password_configured;
     delete payload.tadoku.session_cookie;
@@ -308,11 +311,17 @@
       }
       const result = await updateConfig(payload);
       if (!result.ok) throw new Error(result.error || 'Failed to save');
+      config.anki.api_key_configured = result.anki_api_key_configured;
+      if (payload.anki.api_key !== undefined) {
+        if (config.anki.api_key === payload.anki.api_key) config.anki.api_key = undefined;
+        if (ankiKeyDraft === payload.anki.api_key) ankiKeyDraft = '';
+        delete payload.anki.api_key;
+      }
       applyMiningConfig(payload.mining);
       if (payload.tadoku?.username && payload.tadoku?.password) {
         config.tadoku.password_configured = true;
       }
-      return true;
+      return JSON.stringify(payload);
     } catch (e) {
       saveError = e.message || 'Failed to save';
       showErrorToast('Failed to save settings: ' + saveError);
@@ -335,12 +344,10 @@
           queuedConfig = null;
           break;
         }
-        lastSavedConfig = serialized;
+        lastSavedConfig = saved;
 
         const currentConfig = serializeConfig(config);
-        if (currentConfig !== lastSavedConfig) {
-          queuedConfig = currentConfig;
-        }
+        queuedConfig = currentConfig === lastSavedConfig ? null : currentConfig;
       }
     })();
 
@@ -760,6 +767,7 @@
         <label for="target-lang">Target Language <span class="hint">(ISO 639-2/B)</span></label>
         <input id="target-lang" type="text" placeholder="jpn"
           bind:value={config.target_language} />
+        <p class="hint">Audio and subtitle tracks tagged <code>und</code> count as this language.</p>
       </div>
       <div class="field">
         <label for="native-lang">Native Language <span class="hint">(ISO 639-2/B — secondary subtitle shown alongside)</span></label>
@@ -840,10 +848,10 @@
           }}
         >
           <strong>Automatic sync</strong>
-          <span>Check every five minutes; audiobook checkpoints wait for inactivity.</span>
+          <span>Check every five minutes; group episodes after 5 minutes without playback of the show.</span>
         </button>
       </div>
-      <p class="hint">Completed episodes are ready at 80% watched with no more than 5 minutes remaining. AudioBookShelf audiobooks over 2 hours also appear here with their current uncredited playtime for manual sync. Daily sync sends new audiobook progress at the scheduled hour once at least 30 uncredited minutes have accumulated. Automatic sync uses the same minimum and waits for inactivity. Tadoku receives the duration in seconds; displayed minutes round up to the next tenth. Audiobook checkpoints include the dense tag.</p>
+      <p class="hint">Completed episodes are ready at 80% watched with no more than 5 minutes remaining. Automatic sync waits for 5 minutes without playback of the show, then sends its completed episodes together in one log. AudioBookShelf audiobooks over 2 hours also appear here with their current uncredited playtime for manual sync. Daily sync sends new audiobook progress at the scheduled hour once at least 30 uncredited minutes have accumulated. Automatic audiobook sync uses the same minimum and waits for inactivity. Tadoku receives the duration in seconds; displayed minutes round up to the next tenth. Audiobook checkpoints include the dense tag.</p>
     </section>
 
     <section class="section">
@@ -1022,6 +1030,18 @@
           bind:value={config.anki.url} />
       </div>
       <div class="field">
+        <label for="anki-api-key">API key <span class="hint">(optional)</span></label>
+        <form class="tag-input-row" on:submit|preventDefault={() => { config.anki.api_key = ankiKeyDraft; }}>
+          <input id="anki-api-key" type="password" autocomplete="new-password"
+            placeholder={config.anki.api_key_configured ? 'Key saved. Enter a replacement' : 'AnkiConnect API key'}
+            bind:value={ankiKeyDraft} />
+          <button type="submit" class="btn-small" disabled={!ankiKeyDraft}>Save key</button>
+          {#if config.anki.api_key_configured}
+            <button type="button" class="btn-small" on:click={() => { ankiKeyDraft = ''; config.anki.api_key = ''; }}>Remove key</button>
+          {/if}
+        </form>
+      </div>
+      <div class="field">
         <label for="polling-rate">Polling Rate <span class="hint">(ms)</span></label>
         <input id="polling-rate" type="number" min="200" step="100"
           bind:value={config.anki.polling_rate_ms} />
@@ -1059,6 +1079,33 @@
             config.anki.fields.sentence_translation = e.target.value || null;
           }} />
       </div>
+    </section>
+
+    <section class="section">
+      <h2>Kiku field grouping</h2>
+      <div class="field"><label><input type="checkbox" bind:checked={config.anki.grouping.enabled} /> Merge duplicate notes</label></div>
+      {#if config.anki.grouping.enabled || config.anki.grouping.encounters.enabled}
+        <div class="field"><label for="group-word">Match field</label><input type="text" id="group-word" bind:value={config.anki.grouping.match_field} /></div>
+        <div class="field"><label for="group-furigana">Sentence furigana field</label><input type="text" id="group-furigana" bind:value={config.anki.grouping.furigana_field} /></div>
+        <div class="field"><label for="group-order">New context position</label><select id="group-order" bind:value={config.anki.grouping.order}><option value="front">Front</option><option value="back">Back</option></select></div>
+      {/if}
+      {#if config.anki.grouping.enabled}
+        <div class="field"><label for="group-extra">Additional grouped fields (one per line)</label><textarea id="group-extra" value={config.anki.grouping.additional_fields.join('\n')} on:change={e => config.anki.grouping.additional_fields = e.target.value.split(/\r?\n/).map(v => v.trim()).filter(Boolean)}></textarea></div>
+        <div class="field"><label><input type="checkbox" bind:checked={config.anki.grouping.auto_merge} /> Automatically merge into the oldest exact match</label></div>
+        <div class="field"><label><input type="checkbox" bind:checked={config.anki.grouping.overwrite} /> Overwrite populated context fields on merge</label></div>
+        <div class="field"><label><input type="checkbox" bind:checked={config.anki.grouping.delete_duplicate} /> Delete the new note after a successful merge</label></div>
+      {/if}
+      <h3>Repeat encounters</h3>
+      <div class="field"><label><input type="checkbox" bind:checked={config.anki.grouping.encounters.enabled} /> Collect more context during playback</label></div>
+      {#if config.anki.grouping.encounters.enabled}
+        <p class="hint">Mark a note during review or tag it gsm_watch in Anki. Each new subtitle can add a voiced clip, a screenshot, or both.</p>
+        <div class="field"><label for="watch-tags">Include notes with any of these tags (one per line)</label><textarea id="watch-tags" value={config.anki.grouping.encounters.tags.join('\n')} on:change={e => config.anki.grouping.encounters.tags = e.target.value.split(/\r?\n/).map(v => v.trim()).filter(Boolean)}></textarea></div>
+        <div class="field"><label><input type="checkbox" bind:checked={config.anki.grouping.encounters.unvoiced} /> Include unvoiced notes when speech is detected</label></div>
+        <div class="field"><label><input type="checkbox" bind:checked={config.anki.grouping.encounters.leeches} /> Include leeches</label></div>
+        <div class="field"><label><input type="checkbox" bind:checked={config.anki.grouping.encounters.young} /> Include new and learning cards</label></div>
+        <div class="field"><label for="watch-audio">Audio clips per note</label><input type="number" min="0" step="1" id="watch-audio" bind:value={config.anki.grouping.encounters.audio} /></div>
+        <div class="field"><label for="watch-picture">Screenshots per note</label><input type="number" min="0" step="1" id="watch-picture" bind:value={config.anki.grouping.encounters.screenshots} /><p class="hint">A new audio clip can bring its matching screenshot after the limit. Zero disables that media type.</p></div>
+      {/if}
     </section>
 
     <!-- ── Anki Filtering ───────────────────────────── -->
@@ -1188,6 +1235,10 @@
     <section class="section">
       <h2>Mining Options</h2>
       <div class="field">
+        <label class="checkbox-row"><input type="checkbox" bind:checked={config.mining.send_defaults_on_detection} /> Send default media and fields to Anki on detection</label>
+        <p class="hint">Nagare updates the matched note even when the browser is closed. You can edit it later in History.</p>
+      </div>
+      <div class="field">
         <label for="start-offset">Audio start offset <span class="hint">(ms before subtitle start)</span></label>
         <input id="start-offset" type="number" min="0" max="5000" step="50" bind:value={config.mining.audio_start_offset_ms} />
       </div>
@@ -1274,6 +1325,10 @@
           <input id="auto-approve" type="checkbox" bind:checked={$autoApprove} />
           <label for="auto-approve">Auto-approve new cards with the default matched subtitle range</label>
         </div>
+      </div>
+      <div class="field">
+        <label class="checkbox-row"><input type="checkbox" bind:checked={$showCardConfirmation} /> Show card confirmation while mining</label>
+        <p class="hint">Turn this off to review cards later in History.</p>
       </div>
       <div class="field">
         <div class="checkbox-row">

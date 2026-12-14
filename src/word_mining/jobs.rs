@@ -265,6 +265,7 @@ async fn record_card(state: &Arc<AppState>, job: &Job, index: usize) -> anyhow::
     let note_id = card.note_id.context("Missing note ID")?;
     let draft = &card.draft;
     let dialog = EnrichmentDialogState {
+        grouping: None,
         event: event.clone(),
         matched_text: Some(draft.sentence.clone()),
         history_id: Some(job.history.history_id.clone()),
@@ -291,6 +292,7 @@ async fn record_card(state: &Arc<AppState>, job: &Job, index: usize) -> anyhow::
             job.id.clone(),
             job.history.title.clone(),
             job.track.clone(),
+            None,
             dialog,
             (None, job.settings.audio_ordinal),
         )
@@ -436,6 +438,7 @@ async fn create_card(
     existing.insert(draft.term.clone());
     Ok((
         Some(NewCardEvent {
+            grouped_into: None,
             note_id: id,
             sentence: fields.get(&mapping.sentence).cloned().unwrap_or_default(),
             model_name: job.settings.model.clone(),
@@ -495,10 +498,7 @@ pub async fn resolve_audio(
         bail!("This file has no audio track. Omit the audio field to create text cards.");
     }
     let preferred = tracks.iter().find(|t| {
-        crate::session::SessionManager::language_matches_target(
-            t.language.as_deref(),
-            &config.target_language,
-        )
+        crate::language::language_matches_target(t.language.as_deref(), &config.target_language)
     });
     settings.audio_ordinal = settings.audio_ordinal.or_else(|| {
         preferred
